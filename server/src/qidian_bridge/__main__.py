@@ -13,7 +13,7 @@ class _QuietPollFilter(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         msg = record.getMessage()
-        if '" 200' in msg and ('/health?ping=1' in msg or '/agent/job?' in msg or '/agent/log' in msg or '/agent/prefetch_comment' in msg):
+        if '" 200' in msg and ('/health?ping=1' in msg or '/agent/job?' in msg or '/agent/log' in msg or '/agent/prefetch_' in msg):
             return False
         return True
 

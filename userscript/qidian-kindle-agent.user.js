@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.4.2
-// @description  多标签页并行工作模式：事件驱动极速抓评、翻章静默预热、空闲自动预缓存（支持高评优先/从前到后两种顺序，可调开关与速率，严格让路真实请求），诊断日志直写本地桥接日志，遇验证码仅上报。
+// @version      0.4.3
+// @description  多标签页并行工作模式：事件驱动极速抓评、翻章静默预热、多页共享协同空闲预抓（不重复抓评，支持高评优先/从前到后与速率可调，严格让路真实请求），诊断日志直写本地桥接日志，遇验证码仅上报。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
 // @supportURL   https://github.com/zjsycwmrbig/qidian-kindle/issues
@@ -1061,30 +1061,30 @@
     return out;
   }
 
-  // ---- Gentle idle-time comment prefetcher (high count -> low count, strictly yields to real requests)
+  // ---- Gentle idle-time comment prefetcher (multi-tab shared via bridge claim, strictly yields to real requests)
   function currentChapterIds() {
     const m = /\/chapter\/(\d+)\/(\d+)/.exec(location.pathname);
     return m ? { bookId: m[1], chapterId: m[2] } : null;
   }
 
-  function pickNextIdleSeg() {
+  function listIdleCandidates() {
     const list = (captured.reviewsummary && captured.reviewsummary.data && captured.reviewsummary.data.list) || [];
-    const cands = [];
+    const all = [];
+    const cntBySeg = new Map();
     for (const item of list) {
       const seg = Number(item.segmentId);
       const cnt = Number(item.reviewNum || 0);
       if (seg < 0 || cnt <= 0) continue;
-      if (captured.reviewlists.has(seg) || idleTried.has(seg)) continue;
-      cands.push({ seg, cnt });
+      cntBySeg.set(seg, cnt);
+      all.push({ seg, cnt });
     }
-    if (cands.length === 0) return { next: null, remaining: 0, totalEligible: list.filter((x) => Number(x.segmentId) >= 0 && Number(x.reviewNum || 0) > 0).length };
     if (cfg.idleOrder === 'seg_asc') {
-      cands.sort((a, b) => a.seg - b.seg);
+      all.sort((a, b) => a.seg - b.seg);
     } else {
-      cands.sort((a, b) => (b.cnt - a.cnt) || (a.seg - b.seg));
+      all.sort((a, b) => (b.cnt - a.cnt) || (a.seg - b.seg));
     }
-    const totalEligible = list.filter((x) => Number(x.segmentId) >= 0 && Number(x.reviewNum || 0) > 0).length;
-    return { next: cands[0], remaining: cands.length, totalEligible };
+    const candidates = all.filter((x) => !idleTried.has(x.seg)).map((x) => x.seg);
+    return { candidates, cntBySeg, totalEligible: all.length };
   }
 
   function scheduleIdlePrefetch(delayMs = cfg.idleIntervalMs) {
@@ -1104,14 +1104,52 @@
     if (!ids || !captured.reviewsummary) return;
     if (idleDoneForUrl === captured.url || idleFailStreak >= 3) return;
 
-    const { next, remaining, totalEligible } = pickNextIdleSeg();
-    if (!next) {
+    const { candidates, cntBySeg, totalEligible } = listIdleCandidates();
+    if (candidates.length === 0) {
       idleDoneForUrl = captured.url;
       alog('info', 'idle_prefetch_done', `ch=${ids.chapterId} cached=${captured.reviewlists.size}/${totalEligible}`);
       if (!busy) setBadge(`在线 · 本章已缓 ${captured.reviewlists.size}/${totalEligible}`);
       return;
     }
 
+    // Coordinate across all open tabs via bridge: skip already-cached & sibling-claimed segments!
+    let chosenSeg = null;
+    let cachedCount = captured.reviewlists.size;
+    let total = totalEligible;
+    let allCached = false;
+    try {
+      const claim = await api('POST', '/agent/prefetch_claim', {
+        worker_id: WORKER_ID,
+        book_id: ids.bookId,
+        chapter_id: ids.chapterId,
+        candidates,
+      }, 5000);
+      chosenSeg = claim.segment !== null && claim.segment !== undefined ? Number(claim.segment) : null;
+      cachedCount = Number(claim.cached_count || 0);
+      total = Number(claim.total || totalEligible);
+      allCached = !!claim.all_cached;
+    } catch (e) {
+      // Fallback for older bridge without /agent/prefetch_claim
+      const localNext = candidates.find((s) => !captured.reviewlists.has(s));
+      chosenSeg = localNext !== undefined ? localNext : null;
+      allCached = chosenSeg === null;
+    }
+
+    if (busy || !cfg.idlePrefetch || hasCaptcha()) return;
+
+    if (chosenSeg === null) {
+      if (allCached) {
+        idleDoneForUrl = captured.url;
+        alog('info', 'idle_prefetch_done', `ch=${ids.chapterId} shared_cached=${cachedCount}/${total}`);
+        if (!busy) setBadge(`在线 · 本章已缓 ${cachedCount}/${total}`);
+      } else {
+        // Remaining segments are currently claimed by sibling tabs; check again shortly
+        scheduleIdlePrefetch(2000);
+      }
+      return;
+    }
+
+    const next = { seg: chosenSeg, cnt: cntBySeg.get(chosenSeg) || 0 };
     const el = findCommentBubble(next.seg);
     if (!el) {
       idleTried.add(next.seg);
@@ -1124,8 +1162,8 @@
     try {
       // Re-check right before clicking: foreground/batch jobs ALWAYS win immediately.
       if (busy || hasCaptcha()) return;
-      const doneCnt = totalEligible - remaining + 1;
-      setBadge(`在线 · 预缓 ${doneCnt}/${totalEligible} (#${next.seg}:${next.cnt}评)`);
+      const doneCnt = Math.min(total, cachedCount + 1);
+      setBadge(`在线 · 共享预缓 ${doneCnt}/${total} (#${next.seg}:${next.cnt}评)`);
       const t0 = Date.now();
       clickTimes.set(next.seg, t0);
       const p = waitSeg(next.seg, 5500);
@@ -1133,7 +1171,7 @@
       const res = await p;
       if (res && res.ok && res.json) {
         idleFailStreak = 0;
-        // Also push silently to Mac bridge disk/RAM cache so Kindle gets <10ms hits!
+        // Also push silently to Mac bridge disk/RAM cache so Kindle & sibling tabs share it immediately!
         api('POST', '/agent/prefetch_comment', {
           worker_id: WORKER_ID,
           book_id: ids.bookId,
@@ -1141,7 +1179,7 @@
           segment: next.seg,
           payload: res.json,
         }, 5000).catch(() => {});
-        alog('info', 'idle_prefetch_ok', `seg=${next.seg} cnt=${next.cnt} ms=${Date.now() - t0} prog=${doneCnt}/${totalEligible}`);
+        alog('info', 'idle_prefetch_ok', `seg=${next.seg} cnt=${next.cnt} ms=${Date.now() - t0} prog=${doneCnt}/${total}`);
       } else {
         idleFailStreak++;
         alog('warn', 'idle_prefetch_miss', `seg=${next.seg} reason=${res ? res.reason : 'none'} streak=${idleFailStreak}`);
@@ -1297,7 +1335,7 @@
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', `v0.4.2 rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
+  alog('info', 'boot', `v0.4.3 rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }

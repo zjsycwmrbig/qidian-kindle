@@ -79,6 +79,13 @@ class PrefetchCommentReq(BaseModel):
     payload: dict
 
 
+class PrefetchClaimReq(BaseModel):
+    worker_id: str | None = None
+    book_id: str
+    chapter_id: str
+    candidates: list[int]
+
+
 def create_app(settings: Settings | None = None, relay: Relay | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     rl = relay or Relay(settings)
@@ -214,6 +221,10 @@ def create_app(settings: Settings | None = None, relay: Relay | None = None) -> 
     @app.get("/agent/job")
     async def agent_job(wait: float = 0.0, worker_id: str | None = None, url: str | None = None):
         return await rl.agent_job(wait, worker_id=worker_id, cur_url=url)
+
+    @app.post("/agent/prefetch_claim")
+    async def agent_prefetch_claim(r: PrefetchClaimReq):
+        return rl.claim_prefetch_segment(r.worker_id, r.book_id, r.chapter_id, r.candidates)
 
     @app.post("/agent/prefetch_comment")
     async def agent_prefetch_comment(r: PrefetchCommentReq):

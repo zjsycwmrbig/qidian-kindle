@@ -161,3 +161,40 @@ async def test_reading_sync_inline_nav_and_prefetch_comment(tmp_path):
     assert rp.status_code == 200 and rp.json()["saved"] is True
     got = c.get("/books/101/chapters/202/comments?segment=12&page=1", headers=h)
     assert got.status_code == 200 and got.json()["comments"][0]["content"] == "预抓成功"
+
+
+def test_shared_multi_tab_prefetch_claim(tmp_path):
+    app = create_app(Settings(token="t", cache_dir=tmp_path, min_nav_interval=0))
+    c = TestClient(app)
+    hdr = {"X-Token": "t"}
+
+    # Two tabs claim from the same candidate list -> get distinct segments (no duplicate work)
+    r1 = c.post("/agent/prefetch_claim", headers=hdr, json={
+        "worker_id": "w1", "book_id": "100", "chapter_id": "200", "candidates": [10, 20, 30]
+    }).json()
+    r2 = c.post("/agent/prefetch_claim", headers=hdr, json={
+        "worker_id": "w2", "book_id": "100", "chapter_id": "200", "candidates": [10, 20, 30]
+    }).json()
+    assert r1["segment"] == 10 and r1["cached_count"] == 0
+    assert r2["segment"] == 20 and r2["cached_count"] == 0
+
+    # w1 stores segment 10 -> next claim skips 10 (cached) and 20 (claimed by w2), gets 30
+    c.post("/agent/prefetch_comment", headers=hdr, json={
+        "worker_id": "w1", "book_id": "100", "chapter_id": "200", "segment": 10,
+        "payload": {"code": 0, "data": {"total": 1, "list": [{"reviewId": 1, "content": "a"}]}},
+    })
+    r3 = c.post("/agent/prefetch_claim", headers=hdr, json={
+        "worker_id": "w1", "book_id": "100", "chapter_id": "200", "candidates": [10, 20, 30]
+    }).json()
+    assert r3["segment"] == 30 and r3["cached_count"] == 1 and r3["all_cached"] is False
+
+    # Store remaining 20 and 30 -> all_cached becomes True
+    for seg in (20, 30):
+        c.post("/agent/prefetch_comment", headers=hdr, json={
+            "worker_id": "w2", "book_id": "100", "chapter_id": "200", "segment": seg,
+            "payload": {"code": 0, "data": {"total": 1, "list": [{"reviewId": seg, "content": "ok"}]}},
+        })
+    r4 = c.post("/agent/prefetch_claim", headers=hdr, json={
+        "worker_id": "w1", "book_id": "100", "chapter_id": "200", "candidates": [10, 20, 30]
+    }).json()
+    assert r4["segment"] is None and r4["cached_count"] == 3 and r4["all_cached"] is True

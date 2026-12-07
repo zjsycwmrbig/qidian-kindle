@@ -64,6 +64,7 @@ class Relay:
         self._batch_tasks: list[dict[str, Any]] = []
         self._leases: dict[str, dict[str, Any]] = {}  # job_id -> {worker_id, task_id, ch_item, step, started}
         self._reading_target: dict[str, str] | None = None  # {book_id, chapter_id, url}
+        self._prefetch_claims: dict[tuple[str, str, int], tuple[str, float]] = {}  # (bid,cid,seg)->(wid,exp)
         self._load_batch_state()
 
     # ------------------------------------------------------------ status
@@ -265,12 +266,55 @@ class Relay:
             self._job_event.set()
         return {"ok": True, "url": url}
 
+    def claim_prefetch_segment(
+        self, worker_id: str | None, book_id: str, chapter_id: str, candidates: list[int]
+    ) -> dict[str, Any]:
+        self._check_id(book_id, chapter_id)
+        wid = self._touch_worker(worker_id)
+        bid, cid = str(book_id), str(chapter_id)
+        now = time.time()
+        # Prune expired claims
+        for k in [k for k, (_w, exp) in self._prefetch_claims.items() if now >= exp]:
+            self._prefetch_claims.pop(k, None)
+
+        seen: set[int] = set()
+        ordered: list[int] = []
+        for s in candidates:
+            si = int(s)
+            if si not in seen:
+                seen.add(si)
+                ordered.append(si)
+
+        cached_count = 0
+        chosen: int | None = None
+        for seg in ordered:
+            if self._cached(("cm", bid, cid, seg, 1), 86400 * 7) is not None:
+                cached_count += 1
+                self._prefetch_claims.pop((bid, cid, seg), None)
+                continue
+            if chosen is None:
+                claim = self._prefetch_claims.get((bid, cid, seg))
+                if claim is None or claim[0] == wid:
+                    chosen = seg
+
+        if chosen is not None:
+            self._prefetch_claims[(bid, cid, chosen)] = (wid, now + 20.0)
+
+        return {
+            "segment": chosen,
+            "cached_count": cached_count,
+            "total": len(ordered),
+            "all_cached": cached_count >= len(ordered),
+        }
+
     def store_prefetched_comment(self, book_id: str, chapter_id: str, segment: int, raw_json: dict[str, Any]) -> bool:
         self._check_id(book_id, chapter_id)
-        key = ("cm", str(book_id), str(chapter_id), int(segment), 1)
+        bid, cid, seg = str(book_id), str(chapter_id), int(segment)
+        self._prefetch_claims.pop((bid, cid, seg), None)
+        key = ("cm", bid, cid, seg, 1)
         if self._cached(key, 86400 * 7) is not None:
             return False
-        parsed = parsers.parse_review_list(raw_json, int(segment), 1)
+        parsed = parsers.parse_review_list(raw_json, seg, 1)
         self._store(key, parsed)
         return True
 
