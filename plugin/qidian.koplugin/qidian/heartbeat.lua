@@ -89,7 +89,7 @@ function Heartbeat.probeNow(cb)
         _in_flight = false
         applyResult(ok, r, err)
         if cb then pcall(cb, _state) end
-    end)
+    end, { background = true, timeout_s = 12 })
 end
 
 local function scheduleNext()

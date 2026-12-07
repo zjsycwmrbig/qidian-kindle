@@ -3,13 +3,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](server/pyproject.toml)
 [![KOReader Plugin](https://img.shields.io/badge/KOReader-Plugin-222222.svg)](plugin/qidian.koplugin/)
-[![Userscript v0.4.3](https://img.shields.io/badge/Userscript-v0.4.3-006837.svg)](https://raw.githubusercontent.com/zjsycwmrbig/qidian-kindle/main/userscript/qidian-kindle-agent.user.js)
+[![Userscript v0.4.4](https://img.shields.io/badge/Userscript-v0.4.4-006837.svg)](https://raw.githubusercontent.com/zjsycwmrbig/qidian-kindle/main/userscript/qidian-kindle-agent.user.js)
 
 在 Kindle（KOReader）上原生阅读**起点中文网**书架、目录、已订阅 VIP 章节与**本章说 / 段评**的局域网桥接方案。
 
 > **一键安装油猴脚本**（已安装 Tampermonkey / Violentmonkey / Userscripts 的浏览器点击即弹出安装界面，并支持后续自动更新）：
 >
-> 👉 **[点击一键安装 `qidian-kindle-agent.user.js` (v0.4.3)](https://raw.githubusercontent.com/zjsycwmrbig/qidian-kindle/main/userscript/qidian-kindle-agent.user.js)**
+> 👉 **[点击一键安装 `qidian-kindle-agent.user.js` (v0.4.4)](https://raw.githubusercontent.com/zjsycwmrbig/qidian-kindle/main/userscript/qidian-kindle-agent.user.js)**
 
 ---
 

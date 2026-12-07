@@ -310,7 +310,7 @@ local function cacheChapterComments(my_gen, book_id, cid, meta, on_done)
             elseif on_done then
                 on_done()
             end
-        end)
+        end, { background = true, timeout_s = 45 })
     end
     nextSeg(1)
 end
@@ -366,7 +366,7 @@ local function scheduleBackgroundWork(meta)
                 if idx < #targets then
                     UIManager:scheduleIn(4, function() stepChapter(idx + 1) end)
                 end
-            end)
+            end, { background = true, timeout_s = 60 })
         end
         stepChapter(1)
     end
@@ -459,26 +459,36 @@ function Reader:step(dir)
     self:open(cur.book_id, cid, cur.book_title, false)
 end
 
--- ---- Zero-flash partial-refresh inline loading badge ("---") + auto-popup side-sheet comments
+-- ---- Non-blocking, zero-flash inline loading badge ("---") + auto-popup side-sheet comments
 local comment_handle = nil
 local comment_gen = 0
-local loading_overlay = nil
+local loading_rect = nil
 local showComments
 
-local function hideLoadingBadge()
-    if loading_overlay then
-        local d = loading_overlay.dimen
-        UIManager:close(loading_overlay, "ui", d)
-        loading_overlay = nil
+local function currentPage()
+    local ReaderUI = require("apps/reader/readerui")
+    local ui = ReaderUI.instance
+    if ui and ui.view and ui.view.state then return ui.view.state.page end
+    return nil
+end
+
+-- Clear non-modal "---" badge by dirtying only its tiny rect (no modal stack, no full-screen flash).
+local function hideLoadingBadge(repaint)
+    if not loading_rect then return end
+    local r = loading_rect
+    loading_rect = nil
+    if repaint ~= false then
+        local ReaderUI = require("apps/reader/readerui")
+        if ReaderUI.instance then
+            UIManager:setDirty(ReaderUI.instance, "ui", r)
+        end
     end
 end
 
+-- Paint "---" directly onto Screen.bb WITHOUT UIManager:show(), so page turning & gestures are NEVER blocked!
 local function showLoadingBadge(box)
-    hideLoadingBadge()
-    if not box then
-        showToast("--- 加载评论中…", 10)
-        return
-    end
+    hideLoadingBadge(true)
+    if not box then return end
     local s = UIKit.scale
     local lbl = TextWidget:new{
         text = "---",
@@ -501,9 +511,9 @@ local function showLoadingBadge(box)
     local sz = frame:getSize()
     local x = math.max(0, math.min(Screen:getWidth() - sz.w, math.floor(box.x + (box.w - sz.w) / 2)))
     local y = math.max(0, math.min(Screen:getHeight() - sz.h, math.floor(box.y + (box.h - sz.h) / 2)))
-    local overlay = WidgetContainer:new{ dimen = Geom:new{ x = x, y = y, w = sz.w, h = sz.h }, frame }
-    loading_overlay = overlay
-    UIManager:show(overlay, "ui", overlay.dimen, x, y)
+    frame:paintTo(Screen.bb, x, y)
+    Screen:refreshUI(x, y, sz.w, sz.h)
+    loading_rect = Geom:new{ x = x, y = y, w = sz.w, h = sz.h }
 end
 
 local function openCommentViewer(cur, segment, title, r, box)
@@ -540,7 +550,8 @@ showComments = function(cur, segment, title, force_refresh, box)
     local my_gen = comment_gen
     if comment_handle then comment_handle.cancel(); comment_handle = nil end
 
-    -- Partial-refresh tiny "---" overlay directly over the tag (ZERO full-screen reload flash!).
+    -- Non-blocking direct framebuffer "---" indicator over the tag (does NOT block page turning!).
+    local start_page = currentPage()
     showLoadingBadge(box)
 
     comment_handle = Async.run(function()
@@ -548,12 +559,13 @@ showComments = function(cur, segment, title, force_refresh, box)
     end, function(ok, r, err)
         comment_handle = nil
         if my_gen ~= comment_gen then return end
-        hideLoadingBadge()
-        hideToast()
         local now_cur = Config:getCurrent()
         local same_ch = now_cur and tostring(now_cur.chapter_id) == tostring(cid)
+        local same_page = same_ch and (start_page == nil or currentPage() == start_page)
+        hideLoadingBadge(same_page)
+        hideToast()
         if not ok or not r then
-            if same_ch then
+            if same_page then
                 showToast("获取评论失败: " .. tostring(err or "网络错误"), 3)
             end
             return
@@ -563,10 +575,10 @@ showComments = function(cur, segment, title, force_refresh, box)
         end
         -- Update disk HTML silently so next open shows solid border natively (no full-screen flash now).
         updateTagState(bid, cid, segment, r.total or cnt, "cached")
-        if same_ch then
+        if same_page then
             openCommentViewer(now_cur, segment, title, r, box)
         end
-    end)
+    end, { timeout_s = 35 })
 end
 
 function Reader:showSegmentComments(segment, box)

@@ -78,7 +78,7 @@ function Queue.refresh(cb)
         else
             if cb then pcall(cb, false, err) end
         end
-    end)
+    end, { background = true, timeout_s = 15 })
 end
 
 local function schedulePoll()

@@ -94,9 +94,12 @@ function Qidian:onReaderReady()
                 Config:setProgress(bid, { chapter_id = tostring(cid), title = meta.title })
             end
             -- Notify bridge of active reading chapter so idle browser tab pre-warms it & prefetches comments.
+            if self._sync_handle then self._sync_handle.cancel(); self._sync_handle = nil end
             local Async = require("qidian.async")
             local Api = require("qidian.api")
-            Async.run(function() return Api.syncReading(bid, cid) end, function() end)
+            self._sync_handle = Async.run(function() return Api.syncReading(bid, cid) end, function()
+                self._sync_handle = nil
+            end, { background = true, timeout_s = 10 })
         end
         suppressEndPopup()
         Qidian.applyHoldThreshold()

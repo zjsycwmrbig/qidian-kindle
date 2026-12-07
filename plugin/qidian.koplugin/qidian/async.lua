@@ -4,6 +4,12 @@ local UIManager = require("ui/uimanager")
 local logger = require("logger")
 
 local Async = {}
+local MAX_CONCURRENT = 3
+local active_count = 0
+
+function Async.activeCount()
+    return active_count
+end
 
 local function available()
     return ok_ffi and ffiutil
@@ -45,9 +51,23 @@ end
 Async.serialize = serialize
 
 -- Run `work_fn()` in a child process. `on_done(ok, a, b, c)` runs on the UI thread.
+-- Optional `opts = { background = bool, timeout_s = number }`.
 -- Returns handle `{ cancel = function() ... end }`.
-function Async.run(work_fn, on_done)
+function Async.run(work_fn, on_done, opts)
+    opts = opts or {}
+    local is_bg = opts.background == true
+    local timeout_s = tonumber(opts.timeout_s) or 140
     local cancelled = false
+
+    -- Bound background subprocesses so rapid flips / timers can never fork-bomb or deadlock Kindle.
+    if is_bg and active_count >= MAX_CONCURRENT then
+        logger.dbg("qidian.async: skip bg task, active=", active_count)
+        UIManager:scheduleIn(0.05, function()
+            if not cancelled then on_done(false, nil, "后台任务繁忙") end
+        end)
+        return { cancel = function() cancelled = true end }
+    end
+
     if not available() then
         UIManager:scheduleIn(0.05, function()
             if cancelled then return end
@@ -72,8 +92,17 @@ function Async.run(work_fn, on_done)
         return { cancel = function() end }
     end
 
+    active_count = active_count + 1
+    local slot_released = false
+    local function releaseSlot()
+        if slot_released then return end
+        slot_released = true
+        if active_count > 0 then active_count = active_count - 1 end
+    end
+
     local fd = read_fd
     local done = false
+    local started_at = os.time()
 
     -- Guarantee readAllFromFD (which closes fd via C.close) is called AT MOST ONCE.
     local function readAndClose()
@@ -94,6 +123,7 @@ function Async.run(work_fn, on_done)
     local function finish(raw)
         if done then return end
         done = true
+        releaseSlot()
         if cancelled then return end
         if not raw or raw == "" then
             on_done(false, nil, "请求子进程异常退出")
@@ -130,6 +160,15 @@ function Async.run(work_fn, on_done)
             finish(raw)
             return
         end
+        if os.time() - started_at >= timeout_s then
+            done = true
+            releaseSlot()
+            pcall(ffiutil.terminateSubProcess, pid)
+            readAndClose()
+            reapLater(0)
+            if not cancelled then on_done(false, nil, "请求超时") end
+            return
+        end
         UIManager:scheduleIn(0.2, poll)
     end
     UIManager:scheduleIn(0.2, poll)
@@ -139,6 +178,7 @@ function Async.run(work_fn, on_done)
             if done or cancelled then return end
             cancelled = true
             done = true
+            releaseSlot()
             pcall(ffiutil.terminateSubProcess, pid)
             readAndClose()
             reapLater(0)

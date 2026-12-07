@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.4.3
-// @description  多标签页并行工作模式：事件驱动极速抓评、翻章静默预热、多页共享协同空闲预抓（不重复抓评，支持高评优先/从前到后与速率可调，严格让路真实请求），诊断日志直写本地桥接日志，遇验证码仅上报。
+// @version      0.4.4
+// @description  多标签页并行工作模式：事件驱动极速抓评、翻章静默预热、多页共享协同空闲预抓（防连接池阻塞与重入死锁，支持高评优先/从前到后与速率可调，严格让路真实请求），诊断日志直写本地桥接日志，遇验证码仅上报。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
 // @supportURL   https://github.com/zjsycwmrbig/qidian-kindle/issues
@@ -1112,77 +1112,101 @@
       return;
     }
 
-    // Coordinate across all open tabs via bridge: skip already-cached & sibling-claimed segments!
-    let chosenSeg = null;
-    let cachedCount = captured.reviewlists.size;
-    let total = totalEligible;
-    let allCached = false;
-    try {
-      const claim = await api('POST', '/agent/prefetch_claim', {
-        worker_id: WORKER_ID,
-        book_id: ids.bookId,
-        chapter_id: ids.chapterId,
-        candidates,
-      }, 5000);
-      chosenSeg = claim.segment !== null && claim.segment !== undefined ? Number(claim.segment) : null;
-      cachedCount = Number(claim.cached_count || 0);
-      total = Number(claim.total || totalEligible);
-      allCached = !!claim.all_cached;
-    } catch (e) {
-      // Fallback for older bridge without /agent/prefetch_claim
-      const localNext = candidates.find((s) => !captured.reviewlists.has(s));
-      chosenSeg = localNext !== undefined ? localNext : null;
-      allCached = chosenSeg === null;
-    }
-
-    if (busy || !cfg.idlePrefetch || hasCaptcha()) return;
-
-    if (chosenSeg === null) {
-      if (allCached) {
-        idleDoneForUrl = captured.url;
-        alog('info', 'idle_prefetch_done', `ch=${ids.chapterId} shared_cached=${cachedCount}/${total}`);
-        if (!busy) setBadge(`在线 · 本章已缓 ${cachedCount}/${total}`);
-      } else {
-        // Remaining segments are currently claimed by sibling tabs; check again shortly
-        scheduleIdlePrefetch(2000);
-      }
-      return;
-    }
-
-    const next = { seg: chosenSeg, cnt: cntBySeg.get(chosenSeg) || 0 };
-    const el = findCommentBubble(next.seg);
-    if (!el) {
-      idleTried.add(next.seg);
-      scheduleIdlePrefetch(1000);
-      return;
-    }
-
+    // Lock BEFORE any async bridge call so tick() / timers can NEVER spawn overlapping coroutines on this tab!
     idleInFlight = true;
-    idleTried.add(next.seg);
+    let shouldReschedule = true;
+    let nextDelay = cfg.idleIntervalMs;
     try {
-      // Re-check right before clicking: foreground/batch jobs ALWAYS win immediately.
-      if (busy || hasCaptcha()) return;
+      // Coordinate across all open tabs via bridge: skip already-cached & sibling-claimed segments!
+      let chosenSeg = null;
+      let cachedCount = captured.reviewlists.size;
+      let total = totalEligible;
+      let allCached = false;
+      try {
+        const claim = await api('POST', '/agent/prefetch_claim', {
+          worker_id: WORKER_ID,
+          book_id: ids.bookId,
+          chapter_id: ids.chapterId,
+          candidates,
+        }, 8000);
+        chosenSeg = claim.segment !== null && claim.segment !== undefined ? Number(claim.segment) : null;
+        cachedCount = Number(claim.cached_count || 0);
+        total = Number(claim.total || totalEligible);
+        allCached = !!claim.all_cached;
+      } catch (e) {
+        // Fallback for older bridge without /agent/prefetch_claim
+        const localNext = candidates.find((s) => !captured.reviewlists.has(s));
+        chosenSeg = localNext !== undefined ? localNext : null;
+        allCached = chosenSeg === null;
+      }
+
+      if (busy || !cfg.idlePrefetch || hasCaptcha()) {
+        shouldReschedule = false;
+        return;
+      }
+
+      if (chosenSeg === null) {
+        if (allCached) {
+          idleDoneForUrl = captured.url;
+          shouldReschedule = false;
+          alog('info', 'idle_prefetch_done', `ch=${ids.chapterId} shared_cached=${cachedCount}/${total}`);
+          if (!busy) setBadge(`在线 · 本章已缓 ${cachedCount}/${total}`);
+        } else {
+          // Remaining segments are currently claimed by sibling tabs; check again shortly
+          nextDelay = 2000;
+        }
+        return;
+      }
+
+      const next = { seg: chosenSeg, cnt: cntBySeg.get(chosenSeg) || 0 };
       const doneCnt = Math.min(total, cachedCount + 1);
-      setBadge(`在线 · 共享预缓 ${doneCnt}/${total} (#${next.seg}:${next.cnt}评)`);
       const t0 = Date.now();
-      clickTimes.set(next.seg, t0);
-      const p = waitSeg(next.seg, 5500);
-      triggerClick(el);
-      const res = await p;
-      if (res && res.ok && res.json) {
-        idleFailStreak = 0;
-        // Also push silently to Mac bridge disk/RAM cache so Kindle & sibling tabs share it immediately!
-        api('POST', '/agent/prefetch_comment', {
+      let payloadJson = null;
+
+      // Fast-path: if this tab already has it in memory (e.g. previous upload timed out), upload directly without clicking!
+      const localList = captured.reviewlists.get(next.seg);
+      if (localList && localList[0]) {
+        payloadJson = localList[0];
+      } else {
+        const el = findCommentBubble(next.seg);
+        if (!el) {
+          idleTried.add(next.seg);
+          nextDelay = 1000;
+          return;
+        }
+        if (busy || hasCaptcha()) {
+          shouldReschedule = false;
+          return;
+        }
+        setBadge(`在线 · 共享预缓 ${doneCnt}/${total} (#${next.seg}:${next.cnt}评)`);
+        clickTimes.set(next.seg, t0);
+        const p = waitSeg(next.seg, 5500);
+        triggerClick(el);
+        const res = await p;
+        if (res && res.ok && res.json) {
+          payloadJson = res.json;
+        } else {
+          idleFailStreak++;
+          idleTried.add(next.seg);
+          alog('warn', 'idle_prefetch_miss', `seg=${next.seg} reason=${res ? res.reason : 'none'} streak=${idleFailStreak}`);
+          return;
+        }
+      }
+
+      // AWAIT bridge upload so Chrome's 6-connection pool never backs up and drops prefetch_comment!
+      try {
+        await api('POST', '/agent/prefetch_comment', {
           worker_id: WORKER_ID,
           book_id: ids.bookId,
           chapter_id: ids.chapterId,
           segment: next.seg,
-          payload: res.json,
-        }, 5000).catch(() => {});
+          payload: payloadJson,
+        }, 10000);
+        idleFailStreak = 0;
         alog('info', 'idle_prefetch_ok', `seg=${next.seg} cnt=${next.cnt} ms=${Date.now() - t0} prog=${doneCnt}/${total}`);
-      } else {
-        idleFailStreak++;
-        alog('warn', 'idle_prefetch_miss', `seg=${next.seg} reason=${res ? res.reason : 'none'} streak=${idleFailStreak}`);
+      } catch (e) {
+        alog('warn', 'idle_upload_err', `seg=${next.seg} err=${String(e && e.message || e)}`);
+        nextDelay = Math.max(2000, cfg.idleIntervalMs);
       }
     } finally {
       idleInFlight = false;
@@ -1190,8 +1214,8 @@
         const ws = idleDoneWaiters.splice(0);
         for (const fn of ws) { try { fn(true); } catch (e) { /* noop */ } }
       }
-      if (!busy && bridgeConnected && cfg.idlePrefetch && idleFailStreak < 3 && idleDoneForUrl !== captured.url) {
-        scheduleIdlePrefetch(cfg.idleIntervalMs);
+      if (shouldReschedule && !busy && bridgeConnected && cfg.idlePrefetch && idleFailStreak < 3 && idleDoneForUrl !== captured.url) {
+        scheduleIdlePrefetch(nextDelay);
       }
     }
   }
@@ -1245,9 +1269,9 @@
     try {
       job = await api(
         'GET',
-        `/agent/job?wait=25&worker_id=${encodeURIComponent(WORKER_ID)}&url=${encodeURIComponent(location.href)}`,
+        `/agent/job?wait=12&worker_id=${encodeURIComponent(WORKER_ID)}&url=${encodeURIComponent(location.href)}`,
         null,
-        35000
+        20000
       );
       bridgeConnected = true;
     } catch (e) {
@@ -1268,7 +1292,7 @@
         return false;
       }
       if (!idleInFlight) setBadge(cfg.idlePrefetch ? '在线 · 空闲' : '在线 · 空闲 (预抓关)');
-      scheduleIdlePrefetch(cfg.idleIntervalMs);
+      if (!idleInFlight && !idleTimer) scheduleIdlePrefetch(cfg.idleIntervalMs);
       return true;
     }
     if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
@@ -1335,7 +1359,7 @@
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', `v0.4.3 rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
+  alog('info', 'boot', `v0.4.4 rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }

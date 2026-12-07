@@ -65,6 +65,8 @@ class Relay:
         self._leases: dict[str, dict[str, Any]] = {}  # job_id -> {worker_id, task_id, ch_item, step, started}
         self._reading_target: dict[str, str] | None = None  # {book_id, chapter_id, url}
         self._prefetch_claims: dict[tuple[str, str, int], tuple[str, float]] = {}  # (bid,cid,seg)->(wid,exp)
+        self._cached_cm_keys: set[tuple[str, str, int]] = set()
+        self._scanned_cm_chapters: set[tuple[str, str]] = set()
         self._load_batch_state()
 
     # ------------------------------------------------------------ status
@@ -266,6 +268,27 @@ class Relay:
             self._job_event.set()
         return {"ok": True, "url": url}
 
+    def _scan_cached_cm_chapter(self, bid: str, cid: str) -> None:
+        ch_key = (bid, cid)
+        if ch_key in self._scanned_cm_chapters:
+            return
+        self._scanned_cm_chapters.add(ch_key)
+        # Seed from RAM cache
+        for k in list(self._cache.keys()):
+            if len(k) >= 5 and k[0] == "cm" and str(k[1]) == bid and str(k[2]) == cid and int(k[4]) == 1:
+                self._cached_cm_keys.add((bid, cid, int(k[3])))
+        # Seed from disk cache once per chapter (single directory glob instead of 160 stat/read calls per claim)
+        if self.s.cache_dir and self.s.cache_dir.is_dir():
+            pat = f"cm_{bid}_{cid}_*_1.json"
+            prefix = f"cm_{bid}_{cid}_"
+            suffix = "_1.json"
+            for p in self.s.cache_dir.glob(pat):
+                name = p.name
+                if name.startswith(prefix) and name.endswith(suffix):
+                    mid = name[len(prefix):-len(suffix)]
+                    if mid.lstrip("-").isdigit():
+                        self._cached_cm_keys.add((bid, cid, int(mid)))
+
     def claim_prefetch_segment(
         self, worker_id: str | None, book_id: str, chapter_id: str, candidates: list[int]
     ) -> dict[str, Any]:
@@ -276,6 +299,8 @@ class Relay:
         # Prune expired claims
         for k in [k for k, (_w, exp) in self._prefetch_claims.items() if now >= exp]:
             self._prefetch_claims.pop(k, None)
+
+        self._scan_cached_cm_chapter(bid, cid)
 
         seen: set[int] = set()
         ordered: list[int] = []
@@ -288,13 +313,13 @@ class Relay:
         cached_count = 0
         chosen: int | None = None
         for seg in ordered:
-            if self._cached(("cm", bid, cid, seg, 1), 86400 * 7) is not None:
+            if (bid, cid, seg) in self._cached_cm_keys:
                 cached_count += 1
                 self._prefetch_claims.pop((bid, cid, seg), None)
                 continue
             if chosen is None:
                 claim = self._prefetch_claims.get((bid, cid, seg))
-                if claim is None or claim[0] == wid:
+                if claim is None:
                     chosen = seg
 
         if chosen is not None:
@@ -313,9 +338,11 @@ class Relay:
         self._prefetch_claims.pop((bid, cid, seg), None)
         key = ("cm", bid, cid, seg, 1)
         if self._cached(key, 86400 * 7) is not None:
+            self._cached_cm_keys.add((bid, cid, seg))
             return False
         parsed = parsers.parse_review_list(raw_json, seg, 1)
         self._store(key, parsed)
+        self._cached_cm_keys.add((bid, cid, seg))
         return True
 
     # ------------------------------------------------------------ agent side
