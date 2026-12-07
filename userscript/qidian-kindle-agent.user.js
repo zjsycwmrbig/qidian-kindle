@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.4.4
-// @description  多标签页并行工作模式：事件驱动极速抓评、翻章静默预热、多页共享协同空闲预抓（防连接池阻塞与重入死锁，支持高评优先/从前到后与速率可调，严格让路真实请求），诊断日志直写本地桥接日志，遇验证码仅上报。
+// @version      0.4.5
+// @description  多标签页并行工作模式：短轮询彻底消除多页单连接队头阻塞、事件驱动极速抓评、翻章静默预热、多页共享协同空闲预抓（高评优先/从前到后与速率可调，严格让路真实请求），遇验证码仅上报。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
 // @supportURL   https://github.com/zjsycwmrbig/qidian-kindle/issues
@@ -143,8 +143,8 @@
     const batch = pendingShip.splice(0, 100);
     try {
       GM_xmlhttpRequest({
-        method: 'POST', url: cfg.base + '/agent/logs', timeout: 5000,
-        headers: { 'Content-Type': 'application/json', 'X-Token': cfg.token },
+        method: 'POST', url: cfg.base + '/agent/logs', timeout: 5000, nocache: true,
+        headers: { 'Content-Type': 'application/json', 'X-Token': cfg.token, 'Cache-Control': 'no-store' },
         data: JSON.stringify({ worker_id: WORKER_ID, items: batch }),
         onload: (r) => {
           if (r && r.status === 401) {
@@ -661,12 +661,12 @@
     }
   }
 
-  // ---- bridge HTTP
+  // ---- bridge HTTP (nocache + short requests so Edge/Tampermonkey single keep-alive socket never HOL-blocks)
   function api(method, path, body, timeout = 15000) {
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
-        method, url: cfg.base + path, timeout,
-        headers: { 'Content-Type': 'application/json', 'X-Token': cfg.token },
+        method, url: cfg.base + path, timeout, nocache: true,
+        headers: { 'Content-Type': 'application/json', 'X-Token': cfg.token, 'Cache-Control': 'no-store' },
         data: body ? JSON.stringify(body) : undefined,
         onload: (r) => {
           if (r.status === 401) { reject(new Error('Token 错误(401)，请在油猴菜单设置 Token')); return; }
@@ -1267,11 +1267,12 @@
     resetCapturedIfNavigated();
     let job;
     try {
+      // wait=0 returns in ~1ms and releases the socket immediately, eliminating multi-tab HOL blocking on Edge/Tampermonkey!
       job = await api(
         'GET',
-        `/agent/job?wait=12&worker_id=${encodeURIComponent(WORKER_ID)}&url=${encodeURIComponent(location.href)}`,
+        `/agent/job?wait=0&worker_id=${encodeURIComponent(WORKER_ID)}&url=${encodeURIComponent(location.href)}`,
         null,
-        20000
+        8000
       );
       bridgeConnected = true;
     } catch (e) {
@@ -1286,6 +1287,7 @@
           setBadge('预热当前阅读章…');
           alog('info', 'warm_nav', `to=${job.warm_url}`, true);
           location.href = job.warm_url;
+          await sleep(2000);
           return false;
         }
         await sleep(Math.min((job.nav_wait || 1) * 1000, 3000));
@@ -1293,6 +1295,7 @@
       }
       if (!idleInFlight) setBadge(cfg.idlePrefetch ? '在线 · 空闲' : '在线 · 空闲 (预抓关)');
       if (!idleInFlight && !idleTimer) scheduleIdlePrefetch(cfg.idleIntervalMs);
+      await sleep(document.hidden ? 900 : 450);
       return true;
     }
     if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
@@ -1359,7 +1362,7 @@
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', `v0.4.4 rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
+  alog('info', 'boot', `v0.4.5 rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }
