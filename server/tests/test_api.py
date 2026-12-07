@@ -134,3 +134,30 @@ async def test_agent_log_and_failover(tmp_path):
     assert not j2["idle"] and j2["job_id"] == j1["job_id"]
     rl.agent_result(j2["job_id"], True, {"booklist": SHELF_JSON, "html": ""}, None, worker_id="tab_live")
     assert (await task)[0]["book_id"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_reading_sync_inline_nav_and_prefetch_comment(tmp_path):
+    s = Settings(token="t", cache_dir=tmp_path, min_nav_interval=0, job_timeout=5)
+    rl = Relay(s)
+    c = TestClient(create_app(s, rl))
+    h = {"X-Token": "t"}
+
+    # Sync reading chapter -> idle worker on another page gets warm_url + nav_ok
+    r = c.post("/reading/sync", headers=h, json={"book_id": "101", "chapter_id": "202"})
+    assert r.status_code == 200 and r.json()["ok"]
+    j = await rl.agent_job(0, worker_id="w1", cur_url="https://www.qidian.com/")
+    assert j["idle"] is True and j["warm_url"] == "https://www.qidian.com/chapter/101/202/" and j["nav_ok"] is True
+
+    # Worker already on that chapter gets pure idle (no warm_url)
+    j_same = await rl.agent_job(0, worker_id="w1", cur_url="https://www.qidian.com/chapter/101/202/")
+    assert j_same == {"idle": True}
+
+    # Worker pushes idle-prefetched comment -> served directly from cache without browser roundtrip
+    cmt_json = {"code": 0, "data": {"total": 5, "list": [{"reviewId": 1, "nickName": "u", "content": "预抓成功", "likeCount": 9}]}}
+    rp = c.post("/agent/prefetch_comment", headers=h, json={
+        "worker_id": "w1", "book_id": "101", "chapter_id": "202", "segment": 12, "payload": cmt_json,
+    })
+    assert rp.status_code == 200 and rp.json()["saved"] is True
+    got = c.get("/books/101/chapters/202/comments?segment=12&page=1", headers=h)
+    assert got.status_code == 200 and got.json()["comments"][0]["content"] == "预抓成功"

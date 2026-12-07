@@ -149,6 +149,10 @@ function Api.batchPull(book_id, chapter_ids)
     local body = JSON.encode({ book_id = tostring(book_id), chapter_ids = chapter_ids })
     return doRequest(Config:getServer(), Config:getToken(), "POST", "/batch/pull", body, 30)
 end
+function Api.syncReading(book_id, chapter_id)
+    local body = JSON.encode({ book_id = tostring(book_id), chapter_id = tostring(chapter_id) })
+    return doRequest(Config:getServer(), Config:getToken(), "POST", "/reading/sync", body, 4)
+end
 
 function Api.downloadCover(book_id, dest_path)
     local server = Config:getServer()

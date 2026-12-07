@@ -63,6 +63,7 @@ class Relay:
         self._batch_captcha = False
         self._batch_tasks: list[dict[str, Any]] = []
         self._leases: dict[str, dict[str, Any]] = {}  # job_id -> {worker_id, task_id, ch_item, step, started}
+        self._reading_target: dict[str, str] | None = None  # {book_id, chapter_id, url}
         self._load_batch_state()
 
     # ------------------------------------------------------------ status
@@ -238,8 +239,43 @@ class Relay:
                 return {"idle": False, "job_id": jid, "step": step, "state": "running"}
         return None
 
+    @staticmethod
+    def _norm_url(u: str | None) -> str:
+        if not u:
+            return ""
+        u = re.sub(r"^https?://", "", u.strip())
+        u = u.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+        return u
+
+    def _try_reserve_nav(self) -> tuple[bool, float]:
+        now = time.time()
+        if now < self._next_nav_at:
+            return False, round(self._next_nav_at - now, 2)
+        self._next_nav_at = now + self.s.min_nav_interval + random.uniform(0, 1.5)
+        return True, 0.0
+
+    # ------------------------------------------------------------ reading sync & idle prefetch
+    def set_reading_target(self, book_id: str, chapter_id: str) -> dict[str, Any]:
+        self._check_id(book_id, chapter_id)
+        url = f"https://www.qidian.com/chapter/{book_id}/{chapter_id}/"
+        changed = (not self._reading_target) or (self._reading_target.get("url") != url)
+        self._reading_target = {"book_id": str(book_id), "chapter_id": str(chapter_id), "url": url}
+        if changed:
+            log.info("reading sync target=%s/%s", book_id, chapter_id)
+            self._job_event.set()
+        return {"ok": True, "url": url}
+
+    def store_prefetched_comment(self, book_id: str, chapter_id: str, segment: int, raw_json: dict[str, Any]) -> bool:
+        self._check_id(book_id, chapter_id)
+        key = ("cm", str(book_id), str(chapter_id), int(segment), 1)
+        if self._cached(key, 86400 * 7) is not None:
+            return False
+        parsed = parsers.parse_review_list(raw_json, int(segment), 1)
+        self._store(key, parsed)
+        return True
+
     # ------------------------------------------------------------ agent side
-    def _pick_job_for(self, worker_id: str) -> dict[str, Any] | None:
+    def _pick_job_for(self, worker_id: str, cur_url: str | None = None) -> dict[str, Any] | None:
         # Priority 1: foreground Kindle request
         j = self.job
         if j and j.current is not None:
@@ -252,24 +288,52 @@ class Relay:
             if j.worker_id is None or j.worker_id == worker_id:
                 j.worker_id = worker_id
                 j.last_worker_activity = now
-                return {"idle": False, "job_id": j.id, "step": j.current, "state": j.state}
+                res: dict[str, Any] = {"idle": False, "job_id": j.id, "step": j.current, "state": j.state}
+                if cur_url and self._norm_url(cur_url) != self._norm_url(j.current.get("url")):
+                    nav_ok, nav_wait = self._try_reserve_nav()
+                    res["nav_ok"] = nav_ok
+                    res["nav_wait"] = nav_wait
+                    if nav_ok:
+                        j.state = "running"
+                return res
         # Priority 2: Mac-side batch work (parallel across multiple tabs!)
-        return self._lease_batch_step(worker_id)
+        leased = self._lease_batch_step(worker_id)
+        if leased:
+            if cur_url and self._norm_url(cur_url) != self._norm_url(leased["step"].get("url")):
+                if self._batch_captcha:
+                    leased["nav_ok"] = False
+                    leased["nav_wait"] = 3
+                else:
+                    nav_ok, nav_wait = self._try_reserve_nav()
+                    leased["nav_ok"] = nav_ok
+                    leased["nav_wait"] = nav_wait
+            return leased
+        return None
 
-    async def agent_job(self, wait_s: float = 0.0, worker_id: str | None = None) -> dict[str, Any]:
+    async def agent_job(self, wait_s: float = 0.0, worker_id: str | None = None, cur_url: str | None = None) -> dict[str, Any]:
         wid = self._touch_worker(worker_id)
-        picked = self._pick_job_for(wid)
+        picked = self._pick_job_for(wid, cur_url=cur_url)
+        if not picked and self._reading_target and cur_url and not self._batch_captcha:
+            if self._norm_url(cur_url) != self._norm_url(self._reading_target["url"]):
+                nav_ok, nav_wait = self._try_reserve_nav()
+                if nav_ok:
+                    return {"idle": True, "warm_url": self._reading_target["url"], "nav_ok": True}
+                return {"idle": True, "warm_url": self._reading_target["url"], "nav_ok": False, "nav_wait": nav_wait}
         if not picked and wait_s > 0:
             self._polling += 1
             try:
                 self._job_event.clear()
-                picked = self._pick_job_for(wid)
+                picked = self._pick_job_for(wid, cur_url=cur_url)
                 if not picked:
                     try:
                         await asyncio.wait_for(self._job_event.wait(), timeout=min(wait_s, 30.0))
                     except asyncio.TimeoutError:
                         pass
-                    picked = self._pick_job_for(wid)
+                    picked = self._pick_job_for(wid, cur_url=cur_url)
+                    if not picked and self._reading_target and cur_url and not self._batch_captcha:
+                        if self._norm_url(cur_url) != self._norm_url(self._reading_target["url"]):
+                            nav_ok, nav_wait = self._try_reserve_nav()
+                            return {"idle": True, "warm_url": self._reading_target["url"], "nav_ok": nav_ok, "nav_wait": nav_wait}
             finally:
                 self._polling -= 1
                 self._touch_worker(wid)

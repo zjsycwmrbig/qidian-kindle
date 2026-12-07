@@ -3,13 +3,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](server/pyproject.toml)
 [![KOReader Plugin](https://img.shields.io/badge/KOReader-Plugin-222222.svg)](plugin/qidian.koplugin/)
-[![Userscript v0.3.8](https://img.shields.io/badge/Userscript-v0.3.8-006837.svg)](https://raw.githubusercontent.com/zjsycwmrbig/qidian-kindle/main/userscript/qidian-kindle-agent.user.js)
+[![Userscript v0.4.0](https://img.shields.io/badge/Userscript-v0.4.0-006837.svg)](https://raw.githubusercontent.com/zjsycwmrbig/qidian-kindle/main/userscript/qidian-kindle-agent.user.js)
 
 在 Kindle（KOReader）上原生阅读**起点中文网**书架、目录、已订阅 VIP 章节与**本章说 / 段评**的局域网桥接方案。
 
 > **一键安装油猴脚本**（已安装 Tampermonkey / Violentmonkey / Userscripts 的浏览器点击即弹出安装界面，并支持后续自动更新）：
 >
-> 👉 **[点击一键安装 `qidian-kindle-agent.user.js` (v0.3.8)](https://raw.githubusercontent.com/zjsycwmrbig/qidian-kindle/main/userscript/qidian-kindle-agent.user.js)**
+> 👉 **[点击一键安装 `qidian-kindle-agent.user.js` (v0.4.0)](https://raw.githubusercontent.com/zjsycwmrbig/qidian-kindle/main/userscript/qidian-kindle-agent.user.js)**
 
 ---
 
@@ -36,6 +36,10 @@ Kindle (KOReader 插件) ──HTTP──▶ 局域网桥接服务 (FastAPI, :87
   - 支持在目录中长按单章按当前评论策略缓存，或按范围（`第 X ~ Y 章` / 整卷 / 剩余全部）交给桥接服务后台多标签页并行缓存。
   - 评论按策略筛选（仅热评 / 阈值 / 热评或阈值 / 全部 / 仅正文），完成后 Kindle 自动静默增量同步。
   - **紧凑存储**：每章评论合并为 1 个紧凑 Lua 文件，大幅减少 FAT32 小文件簇浪费。
+- **低延迟同步与空闲自动预抓评论（v0.4.0）**：
+  - **阅读章节自动预热**：Kindle 打开任意章节时自动同步到桥接服务，浏览器空闲标签页会静默预跳转到该章，省去点评论时的跨章跳转等待。
+  - **事件驱动捕获 + 合并导航审批**：`MutationObserver` 替代轮询、`/agent/job` 内联下发导航许可，显著降低浏览器后台标签页 `setTimeout` 节流延迟。
+  - **空闲高→低自动预抓评论**：浏览器停留在当前阅读章且空闲时，按段落评论数从高到低温和预抓（约 2.6~3.5 秒/段）并同步缓存到桥接服务，Kindle 翻到热评段几乎瞬间打开；一旦有真实前台/批量请求立刻让路，可在油猴菜单随时开关。
 - **可轮转本地诊断日志**：
   - 桥接服务与油猴脚本全链路诊断日志（Hook 命中层、气泡定位、点击耗时、重试原因、DOM/内存占用）统一批量写入本地 `server/logs/bridge.log`，总上限默认 **1 MB**（`512 KB × 2` 轮转分卷），自动过滤空闲心跳刷屏。
 

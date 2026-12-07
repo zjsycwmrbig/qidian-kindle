@@ -66,6 +66,19 @@ class BatchPullReq(BaseModel):
     chapter_ids: list[str]
 
 
+class ReadingSyncReq(BaseModel):
+    book_id: str
+    chapter_id: str
+
+
+class PrefetchCommentReq(BaseModel):
+    worker_id: str | None = None
+    book_id: str
+    chapter_id: str
+    segment: int
+    payload: dict
+
+
 def create_app(settings: Settings | None = None, relay: Relay | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     rl = relay or Relay(settings)
@@ -193,10 +206,20 @@ def create_app(settings: Settings | None = None, relay: Relay | None = None) -> 
     async def batch_pull(r: BatchPullReq):
         return rl.batch_pull(r.book_id, r.chapter_ids)
 
+    @app.post("/reading/sync")
+    async def reading_sync(r: ReadingSyncReq):
+        return rl.set_reading_target(r.book_id, r.chapter_id)
+
     # ---- userscript-facing (multi-tab worker pool)
     @app.get("/agent/job")
-    async def agent_job(wait: float = 0.0, worker_id: str | None = None):
-        return await rl.agent_job(wait, worker_id=worker_id)
+    async def agent_job(wait: float = 0.0, worker_id: str | None = None, url: str | None = None):
+        return await rl.agent_job(wait, worker_id=worker_id, cur_url=url)
+
+    @app.post("/agent/prefetch_comment")
+    async def agent_prefetch_comment(r: PrefetchCommentReq):
+        rl._touch_worker(r.worker_id)
+        saved = rl.store_prefetched_comment(r.book_id, r.chapter_id, r.segment, r.payload)
+        return {"ok": True, "saved": saved}
 
     @app.post("/agent/navigate")
     async def agent_navigate(r: NavigateReq):
