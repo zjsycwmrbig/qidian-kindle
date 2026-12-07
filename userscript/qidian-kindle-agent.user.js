@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.3.7
+// @version      0.3.8
 // @description  多标签页并行工作模式：在你自己登录的起点网页中按桥接服务分发抓取书架/目录/正文/筛选后的热评与段评，轻量抑制抽屉渲染以防卡顿死机，诊断日志直写本地桥接日志，遇验证码仅上报。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
@@ -89,7 +89,10 @@
         headers: { 'Content-Type': 'application/json', 'X-Token': cfg.token },
         data: JSON.stringify({ worker_id: WORKER_ID, items: batch }),
         onload: (r) => {
-          if (r && r.status >= 200 && r.status < 300 && !bridgeConnected && !busy) {
+          if (r && r.status === 401) {
+            bridgeConnected = false;
+            setBadge('Token 错误(401)，请在油猴菜单设置 Token', true);
+          } else if (r && r.status >= 200 && r.status < 300 && !bridgeConnected && !busy) {
             bridgeConnected = true;
             setBadge('在线 · 空闲');
           }
@@ -379,8 +382,13 @@
         method, url: cfg.base + path, timeout,
         headers: { 'Content-Type': 'application/json', 'X-Token': cfg.token },
         data: body ? JSON.stringify(body) : undefined,
-        onload: (r) => { try { resolve(JSON.parse(r.responseText)); } catch (e) { reject(e); } },
-        onerror: reject, ontimeout: () => reject(new Error('timeout')),
+        onload: (r) => {
+          if (r.status === 401) { reject(new Error('Token 错误(401)，请在油猴菜单设置 Token')); return; }
+          if (r.status >= 400) { reject(new Error('HTTP ' + r.status)); return; }
+          try { resolve(JSON.parse(r.responseText)); } catch (e) { reject(e); }
+        },
+        onerror: () => reject(new Error('未连上桥接服务')),
+        ontimeout: () => reject(new Error('连接桥接超时')),
       });
     });
   }
@@ -779,7 +787,7 @@
       bridgeConnected = true;
     } catch (e) {
       bridgeConnected = false;
-      setBadge('未连上桥接服务', true);
+      setBadge((e && e.message) || '未连上桥接服务', true);
       await sleep(2000);
       return false;
     }
@@ -833,7 +841,7 @@
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', `v0.3.7 rs=${document.readyState} vis=${document.visibilityState || 'na'} hooks=open:${!!origOpen}/send:${!!origSend}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
+  alog('info', 'boot', `v0.3.8 rs=${document.readyState} vis=${document.visibilityState || 'na'} hooks=open:${!!origOpen}/send:${!!origSend}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }
