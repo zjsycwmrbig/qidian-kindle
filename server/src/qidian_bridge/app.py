@@ -36,6 +36,12 @@ class AgentLogReq(BaseModel):
     event: str = ""
     msg: str = ""
     url: str | None = None
+    ts: str | None = None
+
+
+class AgentLogBatchReq(BaseModel):
+    worker_id: str | None = None
+    items: list[AgentLogReq]
 
 
 class ResultReq(BaseModel):
@@ -201,12 +207,26 @@ def create_app(settings: Settings | None = None, relay: Relay | None = None) -> 
         rl.agent_status(r.job_id, r.state, worker_id=r.worker_id, detail=r.detail)
         return {"ok": True}
 
+    def _emit_agent_log(r: AgentLogReq, fallback_wid: str | None = None) -> None:
+        wid = r.worker_id or fallback_wid or "?"
+        lvl_s = (r.level or "info").lower()
+        lvl = logging.ERROR if lvl_s == "error" else (logging.WARNING if lvl_s in ("warn", "warning") else logging.INFO)
+        ts_part = f"@{r.ts} " if r.ts else ""
+        url_part = f" | url={r.url}" if r.url else ""
+        log.log(lvl, "[agent:%s] %s%s | %s%s", wid, ts_part, r.event, r.msg, url_part)
+
     @app.post("/agent/log")
     async def agent_log(r: AgentLogReq):
         rl._touch_worker(r.worker_id)
-        lvl = logging.WARNING if r.level in ("warn", "warning", "error") else logging.INFO
-        log.log(lvl, "[agent:%s] %s | %s (%s)", r.worker_id or "?", r.event, r.msg, r.url or "")
+        _emit_agent_log(r)
         return {"ok": True}
+
+    @app.post("/agent/logs")
+    async def agent_logs(batch: AgentLogBatchReq):
+        rl._touch_worker(batch.worker_id)
+        for item in batch.items[:200]:
+            _emit_agent_log(item, fallback_wid=batch.worker_id)
+        return {"ok": True, "count": min(len(batch.items), 200)}
 
     @app.post("/agent/result")
     async def agent_result(r: ResultReq):

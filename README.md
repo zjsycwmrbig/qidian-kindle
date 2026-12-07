@@ -3,13 +3,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](server/pyproject.toml)
 [![KOReader Plugin](https://img.shields.io/badge/KOReader-Plugin-222222.svg)](plugin/qidian.koplugin/)
-[![Userscript v0.3.5](https://img.shields.io/badge/Userscript-v0.3.5-006837.svg)](https://raw.githubusercontent.com/zjsycwmrbig/qidian-kindle/main/userscript/qidian-kindle-agent.user.js)
+[![Userscript v0.3.6](https://img.shields.io/badge/Userscript-v0.3.6-006837.svg)](https://raw.githubusercontent.com/zjsycwmrbig/qidian-kindle/main/userscript/qidian-kindle-agent.user.js)
 
 在 Kindle（KOReader）上原生阅读**起点中文网**书架、目录、已订阅 VIP 章节与**本章说 / 段评**的局域网桥接方案。
 
 > **一键安装油猴脚本**（已安装 Tampermonkey / Violentmonkey / Userscripts 的浏览器点击即弹出安装界面，并支持后续自动更新）：
 >
-> 👉 **[点击一键安装 `qidian-kindle-agent.user.js` (v0.3.5)](https://raw.githubusercontent.com/zjsycwmrbig/qidian-kindle/main/userscript/qidian-kindle-agent.user.js)**
+> 👉 **[点击一键安装 `qidian-kindle-agent.user.js` (v0.3.6)](https://raw.githubusercontent.com/zjsycwmrbig/qidian-kindle/main/userscript/qidian-kindle-agent.user.js)**
 
 ---
 
@@ -37,7 +37,7 @@ Kindle (KOReader 插件) ──HTTP──▶ 局域网桥接服务 (FastAPI, :87
   - 评论按策略筛选（仅热评 / 阈值 / 热评或阈值 / 全部 / 仅正文），完成后 Kindle 自动静默增量同步。
   - **紧凑存储**：每章评论合并为 1 个紧凑 Lua 文件，大幅减少 FAT32 小文件簇浪费。
 - **可轮转本地诊断日志**：
-  - 桥接服务与油猴脚本异常日志统一写入本地 `server/logs/bridge.log`，支持按大小自动轮转（默认 2 MB × 2 份）并自动过滤空闲心跳刷屏。
+  - 桥接服务与油猴脚本全链路诊断日志（Hook 命中层、气泡定位、点击耗时、重试原因、DOM/内存占用）统一批量写入本地 `server/logs/bridge.log`，总上限默认 **1 MB**（`512 KB × 2` 轮转分卷），自动过滤空闲心跳刷屏。
 
 ---
 
@@ -90,8 +90,8 @@ QD_TOKEN=your-secret-token make run
 | `QD_AGENT_TOKEN` | 同 `QD_TOKEN` | 油猴脚本独立 Token（可选） |
 | `QD_CACHE_DIR` | `.cache` | 持久化磁盘缓存目录 |
 | `QD_LOG_FILE` | `logs/bridge.log` | 本地日志文件路径 |
-| `QD_LOG_MAX_BYTES` | `2097152` (2 MB) | 单个日志文件最大字节数 |
-| `QD_LOG_BACKUPS` | `2` | 保留的历史轮转日志数量 |
+| `QD_LOG_MAX_BYTES` | `524288` (512 KB) | 单个日志文件最大字节数（配合 1 份备份总计 ≤ 1 MB） |
+| `QD_LOG_BACKUPS` | `1` | 保留的历史轮转日志数量 |
 | `QD_MIN_NAV_INTERVAL` | `2` | 浏览器页面跳转最小间隔（秒） |
 | `QD_JOB_TIMEOUT` | `120` | 前台请求超时时间（秒） |
 

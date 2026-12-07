@@ -9,11 +9,11 @@ from .config import Settings
 
 
 class _QuietPollFilter(logging.Filter):
-    """Drop repetitive 200 OK polling lines so the bridge log stays readable."""
+    """Drop repetitive 200 OK polling/log-ingest access lines so the bridge log stays readable."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         msg = record.getMessage()
-        if '" 200' in msg and ('/health?ping=1' in msg or '/agent/job?' in msg):
+        if '" 200' in msg and ('/health?ping=1' in msg or '/agent/job?' in msg or '/agent/log' in msg):
             return False
         return True
 

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.3.5
+// @version      0.3.6
 // @description  多标签页并行工作模式：在你自己登录的起点网页中按桥接服务分发抓取书架/目录/正文/筛选后的热评与段评，轻量抑制抽屉渲染以防卡顿死机，诊断日志直写本地桥接日志，遇验证码仅上报。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
@@ -65,27 +65,66 @@
   const captured = { url: norm(location.href), booklist: null, reviewsummary: null, reviewlists: new Map() };
   const segWaiters = new Map(); // seg -> [resolveFn, ...]
 
-  // ---- lightweight ring-buffer + bridge log shipper (no DevTools required)
-  const LOG_MAX = 150;
+  // ---- detailed ring-buffer + batched bridge log shipper (persisted to server/logs/bridge.log, <= 1MB)
+  const LOG_MAX = 250;
   let logBuf = [];
+  let pendingShip = [];
+  let shipTimer = null;
   try { logBuf = JSON.parse(sessionStorage.getItem('qdk_logs') || '[]') || []; } catch (e) { logBuf = []; }
-  function alog(level, event, msg, ship = true) {
+
+  function nowTs() {
     const d = new Date();
-    const ts = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}.${String(d.getMilliseconds()).padStart(3, '0')}`;
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}.${String(d.getMilliseconds()).padStart(3, '0')}`;
+  }
+
+  function flushLogs() {
+    if (shipTimer) { clearTimeout(shipTimer); shipTimer = null; }
+    if (pendingShip.length === 0) return;
+    const batch = pendingShip.splice(0, 100);
+    try {
+      GM_xmlhttpRequest({
+        method: 'POST', url: cfg.base + '/agent/logs', timeout: 5000,
+        headers: { 'Content-Type': 'application/json', 'X-Token': cfg.token },
+        data: JSON.stringify({ worker_id: WORKER_ID, items: batch }),
+      });
+    } catch (e) { /* noop */ }
+  }
+
+  function alog(level, event, msg, immediate = false) {
+    const ts = nowTs();
     const line = `${ts} [${WORKER_ID}] ${level.toUpperCase()} ${event}: ${msg}`;
     logBuf.push(line);
     if (logBuf.length > LOG_MAX) logBuf = logBuf.slice(-LOG_MAX);
     try { sessionStorage.setItem('qdk_logs', JSON.stringify(logBuf)); } catch (e) { /* noop */ }
-    if (ship || level === 'warn' || level === 'error') {
-      try {
-        GM_xmlhttpRequest({
-          method: 'POST', url: cfg.base + '/agent/log', timeout: 4000,
-          headers: { 'Content-Type': 'application/json', 'X-Token': cfg.token },
-          data: JSON.stringify({ worker_id: WORKER_ID, level, event, msg, url: location.href }),
-        });
-      } catch (e) { /* noop */ }
+
+    pendingShip.push({ worker_id: WORKER_ID, level, event, msg, url: location.pathname, ts });
+    if (immediate || level === 'warn' || level === 'error' || pendingShip.length >= 15) {
+      flushLogs();
+    } else if (!shipTimer) {
+      shipTimer = setTimeout(flushLogs, 1200);
     }
   }
+
+  function memInfo() {
+    try {
+      const m = performance && performance.memory;
+      if (m && m.usedJSHeapSize) return `${(m.usedJSHeapSize / 1048576).toFixed(1)}MB`;
+    } catch (e) { /* noop */ }
+    return 'na';
+  }
+
+  function drawerDiag() {
+    try {
+      const items = document.querySelectorAll('[class*="drawer"] li, [class*="comment"] li, [class*="review"] li').length;
+      const headings = Array.from(document.querySelectorAll('h2, h3')).filter((h) => (h.textContent || '').includes('评论') && isVisible(h)).length;
+      return `drawerVis=${headings > 0} items=${items}`;
+    } catch (e) { return 'drawer=err'; }
+  }
+
+  try {
+    window.addEventListener('pagehide', flushLogs);
+    window.addEventListener('beforeunload', flushLogs);
+  } catch (e) { /* noop */ }
   function showLogViewer() {
     if (!document.body) return;
     let ov = document.getElementById('qdk-log-modal');
@@ -163,24 +202,35 @@
     });
   }
 
-  function record(url, text, httpStatus = 200) {
+  const clickTimes = new Map(); // seg -> last click timestamp for exact XHR latency measurement
+
+  function record(url, text, httpStatus = 200, layer = 'unknown') {
     resetCapturedIfNavigated();
     try {
       if (url.includes('/webcommon/bookshelf/booklist')) {
-        if (text) captured.booklist = JSON.parse(text);
+        if (text) {
+          captured.booklist = JSON.parse(text);
+          const n = ((captured.booklist.data || {}).listInfo || []).length;
+          alog('info', 'hook_shelf', `layer=${layer} status=${httpStatus} books=${n} bytes=${text.length}`);
+        }
       } else if (url.includes('/chapterreview/reviewsummary')) {
-        if (text) captured.reviewsummary = JSON.parse(text);
+        if (text) {
+          captured.reviewsummary = JSON.parse(text);
+          const list = ((captured.reviewsummary.data || {}).list) || [];
+          const hotN = list.filter((x) => x.isHotSegment || x.isHotComment).length;
+          alog('info', 'hook_summary', `layer=${layer} status=${httpStatus} segs=${list.length} hot=${hotN} total=${(captured.reviewsummary.data || {}).total || 0} bytes=${text.length}`);
+        }
       } else if (url.includes('/chapterreview/reviewlist')) {
         const m = /segmentId=(-?\d+)/.exec(url);
         const seg = m ? +m[1] : null;
         if (httpStatus === 0 || httpStatus >= 400) {
-          alog('warn', 'xhr_http_err', `seg=${seg} status=${httpStatus}`, true);
+          alog('warn', 'xhr_http_err', `layer=${layer} seg=${seg} status=${httpStatus} url=${url.slice(0, 140)}`, true);
           if (seg !== null) notifySeg(seg, { ok: false, reason: `http_${httpStatus}` });
           return;
         }
         const json = JSON.parse(text);
         if (json && typeof json.code === 'number' && json.code !== 0) {
-          alog('warn', 'xhr_api_err', `seg=${seg} code=${json.code} msg=${json.msg || ''}`, true);
+          alog('warn', 'xhr_api_err', `layer=${layer} seg=${seg} code=${json.code} msg=${json.msg || ''}`, true);
           if (seg !== null) notifySeg(seg, { ok: false, reason: `api_${json.code}:${json.msg || ''}` });
           return;
         }
@@ -190,12 +240,18 @@
           if (!captured.reviewlists.has(seg)) captured.reviewlists.set(seg, []);
           const arr = captured.reviewlists.get(seg);
           arr[pno - 1] = json;
-          notifySeg(seg, { ok: true, json });
+          const listLen = ((json.data || {}).list || []).length;
+          const total = (json.data || {}).total || 0;
+          const lat = clickTimes.has(seg) ? `${Date.now() - clickTimes.get(seg)}ms` : 'na';
+          const waited = segWaiters.has(seg);
+          alog('info', 'hook_cmt', `layer=${layer} seg=${seg} p=${pno} status=${httpStatus} list=${listLen}/${total} bytes=${text.length} lat=${lat} waited=${waited}`);
+          notifySeg(seg, { ok: true, json, layer });
         }
       }
     } catch (e) {
       if (url.includes('/chapterreview/reviewlist')) {
         const m = /segmentId=(-?\d+)/.exec(url);
+        alog('warn', 'xhr_parse_err', `layer=${layer} seg=${m ? m[1] : '?'} status=${httpStatus} len=${(text || '').length} err=${String(e && e.message || e)}`, true);
         if (m) notifySeg(+m[1], { ok: false, reason: 'parse_error' });
       }
     }
@@ -213,7 +269,7 @@
   const hookedXhr = new WeakSet();
   const hookStats = { xhrOpen: 0, xhrSend: 0, fetch: 0, respProto: 0, matched: 0 };
 
-  function attachXhrListeners(xhr, fallbackUrl) {
+  function attachXhrListeners(xhr, fallbackUrl, srcLayer) {
     if (hookedXhr.has(xhr)) return;
     hookedXhr.add(xhr);
     const getUrl = () => String(xhr.responseURL || xhr._qdkUrl || fallbackUrl || '');
@@ -221,16 +277,16 @@
       const u = getUrl();
       if (u.includes('chapterreview') || u.includes('booklist')) {
         hookStats.matched++;
-        record(u, readXhrText(xhr), xhr.status || 200);
+        record(u, readXhrText(xhr), xhr.status || 200, srcLayer);
       }
     });
     xhr.addEventListener('abort', () => {
       const u = getUrl();
-      if (u.includes('/chapterreview/reviewlist')) record(u, '', 0);
+      if (u.includes('/chapterreview/reviewlist')) record(u, '', 0, srcLayer + ':abort');
     });
     xhr.addEventListener('error', () => {
       const u = getUrl();
-      if (u.includes('/chapterreview/reviewlist')) record(u, '', 599);
+      if (u.includes('/chapterreview/reviewlist')) record(u, '', 599, srcLayer + ':err');
     });
   }
 
@@ -239,13 +295,13 @@
   W.XMLHttpRequest.prototype.open = function (method, url) {
     hookStats.xhrOpen++;
     this._qdkUrl = String(url || '');
-    attachXhrListeners(this, this._qdkUrl);
+    attachXhrListeners(this, this._qdkUrl, 'xhr_open');
     return origOpen.apply(this, arguments);
   };
   const origSend = W.XMLHttpRequest.prototype.send;
   W.XMLHttpRequest.prototype.send = function () {
     hookStats.xhrSend++;
-    attachXhrListeners(this, this._qdkUrl || '');
+    attachXhrListeners(this, this._qdkUrl || '', 'xhr_send');
     return origSend.apply(this, arguments);
   };
 
@@ -260,12 +316,12 @@
           const u = (resp && resp.url) || url;
           if (u.includes('chapterreview') || u.includes('booklist')) {
             hookStats.matched++;
-            resp.clone().text().then((t) => record(u, t, resp.status));
+            resp.clone().text().then((t) => record(u, t, resp.status, 'fetch'));
           }
         } catch (e) { /* noop */ }
         return resp;
       }, (err) => {
-        if (url.includes('/chapterreview/reviewlist')) record(url, '', 0);
+        if (url.includes('/chapterreview/reviewlist')) record(url, '', 0, 'fetch:err');
         throw err;
       });
     };
@@ -282,7 +338,7 @@
         if (u.includes('chapterreview') || u.includes('booklist')) {
           hookStats.respProto++;
           p.then((data) => {
-            try { record(u, JSON.stringify(data), st); } catch (e) { /* noop */ }
+            try { record(u, JSON.stringify(data), st, 'resp_json'); } catch (e) { /* noop */ }
           }, () => {});
         }
         return p;
@@ -297,7 +353,7 @@
         if (u.includes('chapterreview') || u.includes('booklist')) {
           hookStats.respProto++;
           p.then((txt) => {
-            try { record(u, txt, st); } catch (e) { /* noop */ }
+            try { record(u, txt, st, 'resp_text'); } catch (e) { /* noop */ }
           }, () => {});
         }
         return p;
@@ -493,6 +549,7 @@
     resetCapturedIfNavigated();
     const cached = () => (captured.reviewlists.get(seg) || []).filter(Boolean);
     if (cached().length === 0) {
+      const tFind = Date.now();
       const el = await waitFor(() => findCommentBubble(seg), 6000);
       if (!el) {
         const pN = document.querySelectorAll('main p').length;
@@ -501,11 +558,16 @@
         if (seg === -1) {
           const h1 = document.querySelector('main h1');
           extra = h1 ? ` h1=${h1.outerHTML.slice(0, 160)}` : ' h1=none';
+        } else {
+          const p0 = document.querySelector('main p');
+          extra = p0 ? ` sampleP=${p0.outerHTML.slice(0, 140)}` : '';
         }
-        const msg = `未找到评论气泡 seg=${seg} p=${pN} rev=${revN} sum=${!!captured.reviewsummary}${extra}`;
+        const msg = `未找到评论气泡 seg=${seg} wait=${Date.now() - tFind}ms p=${pN} rev=${revN} sum=${!!captured.reviewsummary} rs=${document.readyState} hidden=${document.hidden}${extra}`;
         alog('warn', 'bubble_miss', msg, true);
         throw new Error(msg);
       }
+      const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0 };
+      alog('info', 'bubble_find', `seg=${seg} wait=${Date.now() - tFind}ms tag=${el.tagName}.${el.className} txt="${(el.textContent || '').trim().slice(0, 16)}" rect=${Math.round(r.x)},${Math.round(r.y)},${Math.round(r.width)}x${Math.round(r.height)} ${drawerDiag()}`);
       let res = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         if (attempt > 0) {
@@ -514,14 +576,15 @@
           try { el.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch (e) { /* noop */ }
         }
         const t0 = Date.now();
+        clickTimes.set(seg, t0);
         const p = waitSeg(seg, 6500);
         triggerClick(el);
         res = await p;
         if (res && res.ok) {
-          alog('info', 'cmt_ok', `seg=${seg} ms=${Date.now() - t0} attempt=${attempt + 1}`);
+          alog('info', 'cmt_ok', `seg=${seg} ms=${Date.now() - t0} attempt=${attempt + 1} layer=${res.layer || 'cache'} ${drawerDiag()}`);
           break;
         }
-        alog('warn', 'cmt_retry', `seg=${seg} attempt=${attempt + 1} reason=${res ? res.reason : 'none'} tag=${el.tagName}.${el.className} hooks=${hookStats.xhrOpen}/${hookStats.xhrSend}/${hookStats.fetch}/${hookStats.respProto}/m=${hookStats.matched}`, true);
+        alog('warn', 'cmt_retry', `seg=${seg} attempt=${attempt + 1} ms=${Date.now() - t0} reason=${res ? res.reason : 'none'} tag=${el.tagName}.${el.className} hooks=${hookStats.xhrOpen}/${hookStats.xhrSend}/${hookStats.fetch}/${hookStats.respProto}/m=${hookStats.matched} hidden=${document.hidden} ${drawerDiag()}`, true);
         if (res && res.reason && res.reason.startsWith('api_')) {
           throw new Error(`评论接口返回 ${res.reason} segment=${seg}`);
         }
@@ -529,6 +592,8 @@
       if (!res || !res.ok) {
         throw new Error(`未获取到评论 segment=${seg} (${res ? res.reason : 'unknown'})`);
       }
+    } else {
+      alog('info', 'cmt_cache_hit', `seg=${seg} pages=${cached().length}`);
     }
     for (let p = 2; p <= (maxPage || 1); p++) {
       const n = cached().length;
@@ -547,12 +612,17 @@
   async function captureSegmentsFast(segs, jobId) {
     const out = {};
     if (!segs || segs.length === 0) return out;
+    const tBatch = Date.now();
     setBatchLiteMode(true);
     let consecutiveFail = 0;
-    let missBubbles = 0, missXhr = 0;
+    let missBubbles = 0, missXhr = 0, okCnt = 0;
+    alog('info', 'batch_start', `jid=${jobId || '-'} segs=${segs.length} dom=${document.getElementsByTagName('*').length} heap=${memInfo()} hidden=${document.hidden}`);
     try {
       for (let i = 0; i < segs.length; i++) {
-        if (hasCaptcha()) break;
+        if (hasCaptcha()) {
+          alog('warn', 'batch_captcha_abort', `jid=${jobId || '-'} at=${i + 1}/${segs.length}`, true);
+          break;
+        }
         const seg = segs[i];
         setBadge(`拉取评论 ${i + 1}/${segs.length}`);
 
@@ -560,20 +630,29 @@
         const existing = captured.reviewlists.get(seg);
         if (existing && existing[0]) {
           out[String(seg)] = [existing[0]];
+          okCnt++;
           continue;
         }
 
         const el = findCommentBubble(seg);
-        if (!el) { missBubbles++; continue; }
+        if (!el) {
+          missBubbles++;
+          alog('warn', 'batch_bubble_miss', `seg=${seg} idx=${i + 1}/${segs.length}`);
+          continue;
+        }
 
+        const tSeg = Date.now();
+        clickTimes.set(seg, tSeg);
         const p = waitSeg(seg, 6500);
         triggerClick(el);
         let res = await p;
 
         // If aborted/timed out once (e.g. Qidian overlay/UI state), dismiss & retry gently once
         if ((!res || !res.ok) && (!res || !String(res.reason || '').startsWith('api_'))) {
+          alog('warn', 'batch_seg_retry', `seg=${seg} ms=${Date.now() - tSeg} reason=${res ? res.reason : 'none'} ${drawerDiag()}`);
           dismissOverlays();
           await sleep(300);
+          clickTimes.set(seg, Date.now());
           const p2 = waitSeg(seg, 6500);
           triggerClick(el);
           res = await p2;
@@ -581,21 +660,29 @@
 
         if (res && res.ok && res.json) {
           out[String(seg)] = [res.json];
+          okCnt++;
           consecutiveFail = 0;
         } else {
           missXhr++;
           consecutiveFail++;
-          // Periodic backoff if site throttles or UI got busy; abort early if hard API error/rate limit
+          alog('warn', 'batch_seg_fail', `seg=${seg} ms=${Date.now() - tSeg} reason=${res ? res.reason : 'none'} streak=${consecutiveFail} hooks=${hookStats.xhrOpen}/${hookStats.xhrSend}/${hookStats.fetch}/${hookStats.respProto}/m=${hookStats.matched}`, true);
           if (consecutiveFail >= 3) await sleep(1500);
-          if (consecutiveFail >= 6) break;
+          if (consecutiveFail >= 6) {
+            alog('error', 'batch_abort_streak', `jid=${jobId || '-'} at=${i + 1}/${segs.length} streak=${consecutiveFail}`, true);
+            break;
+          }
         }
 
-        // Send a lightweight heartbeat every 10 segments so the Mac bridge knows this tab is alive
-        if (jobId && (i + 1) % 10 === 0) {
-          api('POST', '/agent/status', {
-            job_id: jobId, state: 'working', worker_id: WORKER_ID,
-            detail: `cmt ${i + 1}/${segs.length}`,
-          }, 5000).catch(() => {});
+        // Send a lightweight heartbeat & progress snapshot every 10 segments
+        if ((i + 1) % 10 === 0) {
+          const elapsed = Date.now() - tBatch;
+          alog('info', 'batch_progress', `jid=${jobId || '-'} ${i + 1}/${segs.length} ok=${okCnt} missB=${missBubbles} missX=${missXhr} avg=${Math.round(elapsed / (i + 1))}ms dom=${document.getElementsByTagName('*').length} heap=${memInfo()} hidden=${document.hidden}`);
+          if (jobId) {
+            api('POST', '/agent/status', {
+              job_id: jobId, state: 'working', worker_id: WORKER_ID,
+              detail: `cmt ${i + 1}/${segs.length}`,
+            }, 5000).catch(() => {});
+          }
         }
 
         // Yield to browser paint/GC every segment and periodically clear drawer DOM
@@ -610,9 +697,7 @@
     } finally {
       setBatchLiteMode(false);
     }
-    if (missBubbles > 0 || missXhr > 0) {
-      alog('warn', 'batch_cmt_miss', `got=${Object.keys(out).length}/${segs.length} missBubbles=${missBubbles} missXhr=${missXhr}`, true);
-    }
+    alog(missBubbles > 0 || missXhr > 0 ? 'warn' : 'info', 'batch_done', `jid=${jobId || '-'} got=${Object.keys(out).length}/${segs.length} ms=${Date.now() - tBatch} missB=${missBubbles} missX=${missXhr} dom=${document.getElementsByTagName('*').length} heap=${memInfo()}`, true);
     return out;
   }
 
@@ -672,11 +757,17 @@
     busy = true;
     try {
       const step = job.step;
+      alog('info', 'job_recv', `jid=${job.job_id} kind=${step.kind} seg=${step.segment !== undefined ? step.segment : '-'} onTarget=${onTarget(step.url)} rs=${document.readyState} hidden=${document.hidden}`);
       if (!onTarget(step.url)) {
         setBadge('跳转 ' + step.kind + '…');
         const nav = await api('POST', '/agent/navigate', { job_id: job.job_id, worker_id: WORKER_ID });
-        if (nav.ok) location.href = step.url;
-        else await sleep(Math.min((nav.wait || 1) * 1000, 3000));
+        if (nav.ok) {
+          alog('info', 'nav_go', `jid=${job.job_id} kind=${step.kind} to=${step.url}`, true);
+          location.href = step.url;
+        } else {
+          alog('info', 'nav_wait', `jid=${job.job_id} wait=${nav.wait || 1}s`);
+          await sleep(Math.min((nav.wait || 1) * 1000, 3000));
+        }
         return false;
       }
       if (hasCaptcha()) {
@@ -693,8 +784,8 @@
       const t0 = Date.now();
       let payload, error;
       try { payload = await fn(step, job.job_id); } catch (e) { error = String(e && e.message || e); }
-      if (error) alog('error', 'step_err', `kind=${step.kind} ms=${Date.now() - t0} err=${error}`, true);
-      else alog('info', 'step_ok', `kind=${step.kind} ms=${Date.now() - t0}`);
+      if (error) alog('error', 'step_err', `jid=${job.job_id} kind=${step.kind} ms=${Date.now() - t0} hidden=${document.hidden} dom=${document.getElementsByTagName('*').length} heap=${memInfo()} err=${error}`, true);
+      else alog('info', 'step_ok', `jid=${job.job_id} kind=${step.kind} ms=${Date.now() - t0} sum=${!!(payload && payload.reviewsummary)} cmt=${payload && payload.comments ? Object.keys(payload.comments).length : (payload && payload.reviewlists ? payload.reviewlists.length : 0)} heap=${memInfo()}`, true);
       if (!error && hasCaptcha()) {
         setBadge('出现验证码，请手动完成', true);
         if (reportedCaptcha !== job.job_id) {
@@ -712,7 +803,7 @@
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', 'v0.3.5 started', true);
+  alog('info', 'boot', `v0.3.6 rs=${document.readyState} vis=${document.visibilityState || 'na'} hooks=open:${!!origOpen}/send:${!!origSend}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }

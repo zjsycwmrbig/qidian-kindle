@@ -114,6 +114,14 @@ async def test_agent_log_and_failover(tmp_path):
         "worker_id": "w1", "level": "warn", "event": "bubble_miss", "msg": "seg=103", "url": "https://www.qidian.com/x",
     })
     assert r.status_code == 200 and r.json()["ok"]
+    rb = c.post("/agent/logs", headers={"X-Token": "t"}, json={
+        "worker_id": "w1",
+        "items": [
+            {"level": "info", "event": "boot", "msg": "v0.3.6", "ts": "18:22:00.001"},
+            {"level": "warn", "event": "cmt_retry", "msg": "seg=34", "ts": "18:22:01.200"},
+        ],
+    })
+    assert rb.status_code == 200 and rb.json()["count"] == 2
     task = asyncio.create_task(rl.shelf(refresh=True))
     await asyncio.sleep(0.05)
     j1 = await rl.agent_job(0, worker_id="tab_dead")

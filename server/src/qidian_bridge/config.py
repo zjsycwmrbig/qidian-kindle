@@ -19,8 +19,8 @@ class Settings:
     captcha_grace: float = 240.0      # extra time when the user has to solve a captcha by hand
     agent_online_window: float = 90.0
     log_file: Path | None = Path("logs/bridge.log")
-    log_max_bytes: int = 2 * 1024 * 1024   # 2 MB per log file (QD_LOG_MAX_BYTES)
-    log_backups: int = 2                   # keep bridge.log.1 .. bridge.log.N (QD_LOG_BACKUPS)
+    log_max_bytes: int = 512 * 1024        # 512 KB x 2 files (active + 1 backup) <= 1 MB total
+    log_backups: int = 1                   # keep bridge.log + bridge.log.1 (QD_LOG_BACKUPS)
 
     @staticmethod
     def from_env() -> "Settings":
@@ -37,6 +37,6 @@ class Settings:
             min_nav_interval=float(os.getenv("QD_MIN_NAV_INTERVAL", "2")),
             job_timeout=float(os.getenv("QD_JOB_TIMEOUT", "120")),
             log_file=Path(lfile).resolve() if lfile else None,
-            log_max_bytes=int(os.getenv("QD_LOG_MAX_BYTES", str(2 * 1024 * 1024))),
-            log_backups=int(os.getenv("QD_LOG_BACKUPS", "2")),
+            log_max_bytes=int(os.getenv("QD_LOG_MAX_BYTES", str(512 * 1024))),
+            log_backups=int(os.getenv("QD_LOG_BACKUPS", "1")),
         )
