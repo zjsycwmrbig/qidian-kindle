@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+/server/.profile/
+/server/.state/
+/server/.cache/
+/server/logs/
+*.log
+*.log.*
+.DS_Store

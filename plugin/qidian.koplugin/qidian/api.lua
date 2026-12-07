@@ -1,0 +1,218 @@
+-- HTTP wrapper for the bridge (sync primitives + non-blocking async helper).
+local http = require("socket.http")
+local ltn12 = require("ltn12")
+local socketutil = require("socketutil")
+local UIManager = require("ui/uimanager")
+local InfoMessage = require("ui/widget/infomessage")
+local logger = require("logger")
+local Config = require("qidian.config")
+local Async = require("qidian.async")
+local _ = require("gettext")
+
+local JSON
+do
+    local ok, m = pcall(require, "rapidjson")
+    if ok then
+        JSON = {
+            decode = function(s) return m.decode(s) end,
+            encode = function(t) return m.encode(t) end,
+        }
+    else
+        local jm = require("json")
+        JSON = {
+            decode = function(s) return jm.decode(s) end,
+            encode = function(t) return jm.encode(t) end,
+        }
+    end
+end
+
+local TIMEOUT = 130
+
+local ERR_TEXT = {
+    agent_offline = "Mac 浏览器脚本未连接",
+    not_logged_in = "起点未登录，请在 Mac 浏览器中登录起点",
+    not_found = "资源不存在",
+    locked = "该章节需订阅后阅读",
+    upstream = "起点页面异常或网络错误",
+    busy = "桥接服务忙，请稍后再试",
+    bad_request = "请求参数错误",
+    captcha = "请在 Mac 浏览器里手动完成验证",
+}
+
+local Api = {}
+local active_handle = nil
+
+function Api.nz(v)
+    if v == nil or type(v) == "userdata" or type(v) == "function" then return nil end
+    return v
+end
+
+-- Sanitize decoded JSON recursively so rapidjson.null (userdata) never leaks across fork/serialize.
+local function clean(v)
+    local t = type(v)
+    if t == "table" then
+        local out = {}
+        for k, val in pairs(v) do
+            local cv = clean(val)
+            if cv ~= nil then out[k] = cv end
+        end
+        return out
+    elseif t == "userdata" or t == "function" then
+        return nil
+    end
+    return v
+end
+
+local function doRequest(server, tok, method, path, body, timeout_s)
+    local sink = {}
+    local headers = { ["Accept"] = "application/json" }
+    if tok and tok ~= "" then headers["X-Token"] = tok end
+    local source
+    if body then
+        headers["Content-Length"] = tostring(#body)
+        headers["Content-Type"] = "application/json"
+        source = ltn12.source.string(body)
+    else
+        headers["Content-Length"] = "0"
+    end
+    local t = timeout_s or TIMEOUT
+    socketutil:set_timeout(t, t)
+    local ok, code = pcall(function()
+        local _, c = http.request{
+            url = server .. path,
+            method = method,
+            headers = headers,
+            source = source,
+            sink = socketutil.table_sink(sink),
+        }
+        return c
+    end)
+    socketutil:reset_timeout()
+    if not ok then return nil, tostring(code) end
+    if type(code) ~= "number" then return nil, "网络错误: " .. tostring(code) end
+    local text = table.concat(sink)
+    local okj, data = pcall(JSON.decode, text)
+    if not okj or type(data) ~= "table" then
+        logger.warn("qidian: bad json", code, text:sub(1, 100))
+        return nil, "服务器响应无效 (HTTP " .. code .. ")"
+    end
+    data = clean(data)
+    if code >= 400 then
+        local ec = data.error
+        local msg = data.message or (ec and ERR_TEXT[ec]) or ec or ("HTTP " .. code)
+        return nil, msg, ec
+    end
+    return data
+end
+
+local function withRefresh(path, refresh)
+    if not refresh then return path end
+    return path .. (path:find("?", 1, true) and "&refresh=1" or "?refresh=1")
+end
+
+-- Sync API calls (safe to invoke inside Async.run child process).
+function Api.health() return doRequest(Config:getServer(), Config:getToken(), "GET", "/health", nil, 6) end
+function Api.healthPing(server, tok)
+    return doRequest(server or Config:getServer(), tok or Config:getToken(), "GET", "/health?ping=1", nil, 6)
+end
+function Api.shelf(refresh)
+    return doRequest(Config:getServer(), Config:getToken(), "GET", withRefresh("/shelf", refresh))
+end
+function Api.toc(book_id, refresh)
+    return doRequest(Config:getServer(), Config:getToken(), "GET",
+        withRefresh("/books/" .. tostring(book_id) .. "/toc", refresh))
+end
+function Api.chapter(book_id, cid, refresh)
+    return doRequest(Config:getServer(), Config:getToken(), "GET",
+        withRefresh("/books/" .. tostring(book_id) .. "/chapters/" .. tostring(cid), refresh))
+end
+function Api.comments(book_id, cid, segment, page, refresh)
+    local p = string.format("/books/%s/chapters/%s/comments?segment=%d&page=%d",
+        tostring(book_id), tostring(cid), tonumber(segment) or -1, tonumber(page) or 1)
+    return doRequest(Config:getServer(), Config:getToken(), "GET", withRefresh(p, refresh))
+end
+
+-- Mac-side batch task APIs (fast LAN calls, never wait on browser).
+function Api.batchList()
+    return doRequest(Config:getServer(), Config:getToken(), "GET", "/batch/tasks", nil, 10)
+end
+function Api.batchCreate(payload)
+    return doRequest(Config:getServer(), Config:getToken(), "POST", "/batch/tasks", JSON.encode(payload), 15)
+end
+function Api.batchPost(path)
+    return doRequest(Config:getServer(), Config:getToken(), "POST", path, "{}", 10)
+end
+function Api.batchDelete(task_id)
+    return doRequest(Config:getServer(), Config:getToken(), "DELETE", "/batch/tasks/" .. tostring(task_id), nil, 10)
+end
+function Api.batchPull(book_id, chapter_ids)
+    local body = JSON.encode({ book_id = tostring(book_id), chapter_ids = chapter_ids })
+    return doRequest(Config:getServer(), Config:getToken(), "POST", "/batch/pull", body, 30)
+end
+
+function Api.downloadCover(book_id, dest_path)
+    local server = Config:getServer()
+    local tok = Config:getToken()
+    local headers = {}
+    if tok and tok ~= "" then headers["X-Token"] = tok end
+    local sink = {}
+    socketutil:set_timeout(15, 15)
+    local ok, code = pcall(function()
+        local _, c = http.request{
+            url = server .. "/books/" .. tostring(book_id) .. "/cover",
+            method = "GET",
+            headers = headers,
+            sink = socketutil.table_sink(sink),
+        }
+        return c
+    end)
+    socketutil:reset_timeout()
+    if not ok or code ~= 200 then return false end
+    local body = table.concat(sink)
+    if #body < 200 then return false end
+    local tmp = dest_path .. ".tmp"
+    local f = io.open(tmp, "wb")
+    if not f then return false end
+    f:write(body)
+    f:close()
+    os.rename(tmp, dest_path)
+    return true
+end
+
+-- Non-blocking request with cancellable loading dialog.
+-- `work_fn` runs in a subprocess and should return `(data, err, code)`.
+function Api.async(work_fn, loading_text, on_done)
+    if active_handle then
+        UIManager:show(InfoMessage:new{ text = _("已有请求进行中，请稍候"), timeout = 2 })
+        return
+    end
+    local cancelled = false
+    local handle
+    local dialog
+    dialog = InfoMessage:new{
+        text = (loading_text or _("正在通过 Mac 浏览器取数据，请稍候…")) .. "\n" .. _("（轻触屏幕可取消）"),
+        dismiss_callback = function()
+            if handle and not cancelled then
+                cancelled = true
+                handle.cancel()
+                active_handle = nil
+            end
+        end,
+    }
+    UIManager:show(dialog)
+
+    handle = Async.run(work_fn, function(ok, data, err, code)
+        active_handle = nil
+        if cancelled then return end
+        dialog.dismiss_callback = nil
+        UIManager:close(dialog)
+        if not ok then
+            on_done(nil, err or "请求失败")
+        else
+            on_done(data, err, code)
+        end
+    end)
+    active_handle = handle
+end
+
+return Api

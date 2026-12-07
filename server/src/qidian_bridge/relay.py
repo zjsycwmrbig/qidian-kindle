@@ -1,0 +1,657 @@
+"""Multi-tab userscript relay + Mac-side persistent batch cache engine.
+
+Each open Qidian browser tab registers a `worker_id` and long-polls `/agent/job`.
+- Foreground Kindle requests (shelf/toc/chapter/comments) always take priority.
+- Background batch tasks run locally on the Mac bridge and dispatch chapters across
+  multiple open browser tabs in parallel, saving chapters + filtered comments (hot /
+  min_count) directly to Mac disk cache. Kindle then pulls finished chapters & comments
+  in bulk via `POST /batch/pull` with minimal radio wakeups.
+- If any tab reports a captcha, dispatching pauses globally until the human solves it.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import random
+import re
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from . import parsers
+from .config import Settings
+from .errors import AgentOffline, BadRequest, Locked, NotFound, Upstream
+
+log = logging.getLogger("qidian.relay")
+
+Step = dict[str, Any]
+NextStep = Callable[[list[dict[str, Any]]], "Step | None"]
+
+
+@dataclass
+class Job:
+    kind: str
+    first: Step
+    next_step: NextStep
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
+    worker_id: str | None = None
+    last_worker_activity: float = 0.0
+    results: list[dict[str, Any]] = field(default_factory=list)
+    current: Step | None = None
+    state: str = "queued"  # queued|running|captcha
+    deadline: float = 0.0
+    future: asyncio.Future = field(default_factory=lambda: asyncio.get_event_loop().create_future())
+    captcha_extended: bool = False
+
+
+class Relay:
+    def __init__(self, settings: Settings):
+        self.s = settings
+        self._lock = asyncio.Lock()
+        self.job: Job | None = None
+        self.last_seen = 0.0
+        self._workers: dict[str, float] = {}          # worker_id -> last_seen_ts
+        self._polling = 0
+        self._job_event = asyncio.Event()
+        self._next_nav_at = 0.0
+        self._cache: dict[tuple, tuple[float, Any]] = {}
+        # Mac-side batch state
+        self._batch_paused = False
+        self._batch_captcha = False
+        self._batch_tasks: list[dict[str, Any]] = []
+        self._leases: dict[str, dict[str, Any]] = {}  # job_id -> {worker_id, task_id, ch_item, step, started}
+        self._load_batch_state()
+
+    # ------------------------------------------------------------ status
+    @property
+    def workers_online(self) -> int:
+        now = time.time()
+        return sum(1 for ts in self._workers.values() if now - ts < self.s.agent_online_window)
+
+    @property
+    def agent_online(self) -> bool:
+        return self._polling > 0 or self.workers_online > 0 or (time.time() - self.last_seen < self.s.agent_online_window)
+
+    def _touch_worker(self, worker_id: str | None) -> str:
+        wid = (worker_id or "default").strip() or "default"
+        now = time.time()
+        self.last_seen = now
+        self._workers[wid] = now
+        # Prune very stale workers (> 10 min)
+        for k in [k for k, ts in self._workers.items() if now - ts > 600]:
+            self._workers.pop(k, None)
+        return wid
+
+    # ------------------------------------------------------------ cache (mem + disk)
+    def _cache_path(self, key: tuple) -> Path | None:
+        if not self.s.cache_dir:
+            return None
+        name = "_".join(re.sub(r"[^a-zA-Z0-9_-]", "", str(k)) for k in key) + ".json"
+        return self.s.cache_dir / name
+
+    def _cached(self, key: tuple, ttl: float, refresh: bool = False):
+        if refresh:
+            return None
+        hit = self._cache.get(key)
+        if hit and time.time() - hit[0] < ttl:
+            return hit[1]
+        p = self._cache_path(key)
+        if p and p.is_file():
+            try:
+                rec = json.loads(p.read_text(encoding="utf-8"))
+                if time.time() - float(rec.get("ts", 0)) < ttl:
+                    val = rec["val"]
+                    self._cache[key] = (float(rec["ts"]), val)
+                    return val
+            except Exception:  # noqa: BLE001
+                pass
+        return None
+
+    def _store(self, key: tuple, value: Any):
+        ts = time.time()
+        self._cache[key] = (ts, value)
+        p = self._cache_path(key)
+        if p:
+            try:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(json.dumps({"ts": ts, "val": value}, ensure_ascii=False), encoding="utf-8")
+            except Exception:  # noqa: BLE001
+                pass
+        return value
+
+    # ------------------------------------------------------------ batch persistence
+    def _batch_file(self) -> Path | None:
+        return (self.s.cache_dir / "batch_tasks.json") if self.s.cache_dir else None
+
+    def _save_batch_state(self) -> None:
+        p = self._batch_file()
+        if not p:
+            return
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps({"paused": self._batch_paused, "tasks": self._batch_tasks}, ensure_ascii=False), encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _load_batch_state(self) -> None:
+        p = self._batch_file()
+        if not p or not p.is_file():
+            return
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+            self._batch_paused = bool(rec.get("paused"))
+            self._batch_tasks = rec.get("tasks") or []
+            for t in self._batch_tasks:
+                for ch in t.get("chapters") or []:
+                    if ch.get("state") == "running":
+                        ch["state"] = "pending"
+                if t.get("state") == "running":
+                    t["state"] = "paused" if self._batch_paused else "queued"
+                self._recompute_task(t)
+        except Exception:  # noqa: BLE001
+            self._batch_tasks = []
+
+    @staticmethod
+    def _recompute_task(t: dict[str, Any]) -> None:
+        chs = t.get("chapters") or []
+        done = sum(1 for c in chs if c.get("state") == "done")
+        failed = sum(1 for c in chs if c.get("state") == "failed")
+        running = [c.get("title") for c in chs if c.get("state") == "running"]
+        pending = sum(1 for c in chs if c.get("state") == "pending")
+        t["ch_done"] = done
+        t["ch_failed"] = failed
+        t["ch_total"] = len(chs)
+        t["cmt_done"] = sum(int(c.get("cmt_done") or 0) for c in chs)
+        t["cmt_total"] = sum(int(c.get("cmt_total") or 0) for c in chs)
+        t["active_chapters"] = running
+        t["updated_at"] = int(time.time())
+        if pending == 0 and not running:
+            if failed > 0 and done == 0:
+                t["state"] = "failed"
+            elif failed > 0:
+                t["state"] = "partial"
+            else:
+                t["state"] = "done"
+
+    def _expire_stale_leases(self) -> None:
+        now = time.time()
+        for jid, lease in list(self._leases.items()):
+            last_hb = lease.get("last_hb", lease["started"])
+            # Reclaim if worker went silent > 90s (or total > 300s) and not waiting on captcha
+            if not self._batch_captcha and (now - last_hb > 90 or now - lease["started"] > 300):
+                log.warning("reclaim stale batch lease jid=%s wid=%s ch=%s", jid, lease["worker_id"], lease["ch_item"].get("title"))
+                lease["ch_item"]["state"] = "pending"
+                self._leases.pop(jid, None)
+                self._recompute_task(lease["task"])
+
+    def _lease_batch_step(self, worker_id: str) -> dict[str, Any] | None:
+        """Assign an existing or new batch chapter lease to `worker_id`."""
+        self._expire_stale_leases()
+        # Return existing active lease for this worker (survives page navigation!)
+        for jid, lease in self._leases.items():
+            if lease["worker_id"] == worker_id:
+                return {"idle": False, "job_id": jid, "step": lease["step"], "state": "captcha" if self._batch_captcha else "running"}
+        if self._batch_paused or self._batch_captcha:
+            return None
+        for t in self._batch_tasks:
+            if t.get("state") not in ("queued", "running"):
+                continue
+            for ch in t.get("chapters") or []:
+                if ch.get("state") != "pending":
+                    continue
+                # Fast-path: if chapter AND comments aren't needed (already cached on Mac disk)
+                cid = str(ch["id"])
+                bid = str(t["book_id"])
+                mode = t.get("comment_mode", "hot_or_count")
+                min_cnt = int(t.get("comment_min_count", 10))
+                cached_ch = self._cached(("ch", bid, cid), 86400 * 7)
+                if cached_ch and mode == "none":
+                    ch["state"] = "done"
+                    ch["cmt_done"] = 0
+                    ch["cmt_total"] = 0
+                    self._recompute_task(t)
+                    self._save_batch_state()
+                    continue
+                # Lease this chapter + its filtered comments as one tab-local step!
+                ch["state"] = "running"
+                t["state"] = "running"
+                jid = "b_" + uuid.uuid4().hex[:10]
+                step = {
+                    "kind": "chapter",
+                    "url": f"https://www.qidian.com/chapter/{bid}/{cid}/",
+                    "comment_filter": {"mode": mode, "min_count": min_cnt},
+                }
+                self._leases[jid] = {
+                    "worker_id": worker_id,
+                    "task": t,
+                    "ch_item": ch,
+                    "step": step,
+                    "started": time.time(),
+                    "last_hb": time.time(),
+                }
+                log.info("batch lease start jid=%s wid=%s ch=%s (%s)", jid, worker_id, cid, ch.get("title"))
+                self._recompute_task(t)
+                self._save_batch_state()
+                return {"idle": False, "job_id": jid, "step": step, "state": "running"}
+        return None
+
+    # ------------------------------------------------------------ agent side
+    def _pick_job_for(self, worker_id: str) -> dict[str, Any] | None:
+        # Priority 1: foreground Kindle request
+        j = self.job
+        if j and j.current is not None:
+            now = time.time()
+            # Failover if assigned tab went silent > 25s (and not waiting on manual captcha)
+            if j.worker_id and j.worker_id != worker_id and j.state != "captcha":
+                if j.last_worker_activity > 0 and now - j.last_worker_activity > 25:
+                    log.warning("foreground job failover jid=%s from=%s to=%s", j.id, j.worker_id, worker_id)
+                    j.worker_id = None
+            if j.worker_id is None or j.worker_id == worker_id:
+                j.worker_id = worker_id
+                j.last_worker_activity = now
+                return {"idle": False, "job_id": j.id, "step": j.current, "state": j.state}
+        # Priority 2: Mac-side batch work (parallel across multiple tabs!)
+        return self._lease_batch_step(worker_id)
+
+    async def agent_job(self, wait_s: float = 0.0, worker_id: str | None = None) -> dict[str, Any]:
+        wid = self._touch_worker(worker_id)
+        picked = self._pick_job_for(wid)
+        if not picked and wait_s > 0:
+            self._polling += 1
+            try:
+                self._job_event.clear()
+                picked = self._pick_job_for(wid)
+                if not picked:
+                    try:
+                        await asyncio.wait_for(self._job_event.wait(), timeout=min(wait_s, 30.0))
+                    except asyncio.TimeoutError:
+                        pass
+                    picked = self._pick_job_for(wid)
+            finally:
+                self._polling -= 1
+                self._touch_worker(wid)
+        return picked or {"idle": True}
+
+    def agent_navigate(self, job_id: str, worker_id: str | None = None) -> dict[str, Any]:
+        self._touch_worker(worker_id)
+        valid = (self.job and self.job.id == job_id) or (job_id in self._leases)
+        if not valid:
+            return {"ok": False, "wait": 2}
+        if self._batch_captcha and job_id in self._leases:
+            return {"ok": False, "wait": 3}
+        now = time.time()
+        if now < self._next_nav_at:
+            return {"ok": False, "wait": round(self._next_nav_at - now, 1)}
+        self._next_nav_at = now + self.s.min_nav_interval + random.uniform(0, 2)
+        if self.job and self.job.id == job_id:
+            self.job.state = "running"
+            self.job.last_worker_activity = now
+        if job_id in self._leases:
+            self._leases[job_id]["last_hb"] = now
+        return {"ok": True}
+
+    def agent_status(self, job_id: str, state: str, worker_id: str | None = None, detail: str | None = None) -> None:
+        wid = self._touch_worker(worker_id)
+        now = time.time()
+        if self.job and self.job.id == job_id:
+            self.job.last_worker_activity = now
+            if state == "captcha":
+                self.job.state = "captcha"
+                if not self.job.captcha_extended:
+                    self.job.captcha_extended = True
+                    self.job.deadline += self.s.captcha_grace
+                    log.warning("foreground captcha pause jid=%s wid=%s", job_id, wid)
+        if job_id in self._leases:
+            self._leases[job_id]["last_hb"] = now
+            if state == "captcha":
+                self._batch_captcha = True
+                log.warning("batch captcha pause jid=%s wid=%s", job_id, wid)
+        if detail:
+            log.info("agent status jid=%s wid=%s state=%s detail=%s", job_id, wid, state, detail)
+
+    def _process_chapter_payload(self, book_id: str, chapter_id: str, p: dict[str, Any]) -> tuple[dict[str, Any], int, int]:
+        ch = parsers.parse_chapter(p["html"])
+        if ch["locked"] and len(ch["paragraphs"]) < 10:
+            raise Locked("该章节未订阅")
+        if not ch["paragraphs"]:
+            raise Upstream("未解析到正文")
+        summary = p.get("reviewsummary")
+        smap = parsers.parse_review_summary(summary) if summary else {}
+        for para in ch["paragraphs"]:
+            info = smap.get(para["index"])
+            if info:
+                para["review_count"] = info["count"]
+                para["is_hot"] = info["is_hot"]
+            else:
+                para["is_hot"] = False
+        chap_info = smap.get(-1, {})
+        total = ((summary or {}).get("data") or {}).get("total") or sum(v["count"] for v in smap.values())
+        ch_obj = self._store(("ch", book_id, chapter_id), {
+            "book_id": book_id, "chapter_id": chapter_id, "title": ch["title"],
+            "prev_chapter_id": ch["prev_chapter_id"], "next_chapter_id": ch["next_chapter_id"],
+            "paragraphs": ch["paragraphs"], "total_reviews": int(total or 0),
+            "chap_is_hot": bool(chap_info.get("is_hot")),
+        })
+        # Also store any bundled comments returned by the tab!
+        raw_cmts = p.get("comments") or {}
+        cmt_saved = 0
+        for seg_str, lists in raw_cmts.items():
+            try:
+                seg = int(seg_str)
+                if lists:
+                    parsed = parsers.parse_review_list(lists[0], seg, 1)
+                    self._store(("cm", book_id, chapter_id, seg, 1), parsed)
+                    cmt_saved += 1
+            except Exception:  # noqa: BLE001
+                continue
+        cmt_expected = int(p.get("comments_expected") or cmt_saved)
+        return ch_obj, cmt_saved, cmt_expected
+
+    def agent_result(self, job_id: str, ok: bool, payload: dict | None, error: str | None, worker_id: str | None = None) -> None:
+        wid = self._touch_worker(worker_id)
+        # 1) Check batch lease first
+        if job_id in self._leases:
+            lease = self._leases.pop(job_id)
+            self._batch_captcha = False
+            t = lease["task"]
+            ch_item = lease["ch_item"]
+            dur = round(time.time() - lease["started"], 2)
+            if not ok:
+                ch_item["state"] = "failed"
+                ch_item["err"] = error or "页面抓取失败"
+                t["last_error"] = f"{ch_item['title']}: {ch_item['err']}"
+                log.warning("batch fail jid=%s wid=%s dur=%.2fs ch=%s err=%s", job_id, wid, dur, ch_item.get("title"), ch_item["err"])
+            else:
+                try:
+                    _, cmt_done, cmt_total = self._process_chapter_payload(str(t["book_id"]), str(ch_item["id"]), payload or {})
+                    ch_item["state"] = "done"
+                    ch_item["err"] = None
+                    ch_item["cmt_done"] = cmt_done
+                    ch_item["cmt_total"] = cmt_total
+                    log.info("batch done jid=%s wid=%s dur=%.2fs ch=%s cmt=%d/%d", job_id, wid, dur, ch_item.get("title"), cmt_done, cmt_total)
+                except Exception as e:  # noqa: BLE001
+                    ch_item["state"] = "failed"
+                    ch_item["err"] = getattr(e, "message", str(e))
+                    t["last_error"] = f"{ch_item['title']}: {ch_item['err']}"
+                    log.warning("batch parse fail jid=%s wid=%s ch=%s err=%s", job_id, wid, ch_item.get("title"), ch_item["err"])
+            self._recompute_task(t)
+            self._save_batch_state()
+            self._job_event.set()
+            return
+
+        # 2) Foreground job
+        j = self.job
+        if not j or j.id != job_id or j.future.done():
+            return
+        j.last_worker_activity = time.time()
+        if not ok:
+            log.warning("fg fail jid=%s kind=%s wid=%s err=%s", job_id, j.kind, wid, error)
+            j.future.set_exception(Upstream(error or "页面解析失败"))
+            return
+        j.results.append(payload or {})
+        try:
+            nxt = j.next_step(j.results)
+        except Exception as e:  # noqa: BLE001
+            j.future.set_exception(e)
+            return
+        if nxt is None:
+            j.future.set_result(j.results)
+        else:
+            j.current = nxt
+            j.state = "running"
+            self._job_event.set()
+
+    # ------------------------------------------------------------ batch API (Kindle -> Mac)
+    def batch_list(self) -> dict[str, Any]:
+        self._expire_stale_leases()
+        return {
+            "paused": self._batch_paused,
+            "captcha": self._batch_captcha,
+            "workers_online": self.workers_online,
+            "tasks": [
+                {k: v for k, v in t.items() if k != "chapters"}
+                | {"cached_chapter_ids": [str(c["id"]) for c in t.get("chapters") or [] if c.get("state") == "done"]}
+                for t in self._batch_tasks
+            ],
+        }
+
+    def batch_create(self, book_id: str, book_title: str, label: str, chapters: list[dict[str, Any]],
+                     comment_mode: str = "hot_or_count", comment_min_count: int = 10) -> dict[str, Any]:
+        self._check_id(book_id)
+        if comment_mode not in ("none", "hot", "count", "hot_or_count", "all"):
+            raise BadRequest("invalid comment_mode")
+        items = []
+        for ch in chapters:
+            cid = str(ch.get("id") or ch.get("chapter_id") or "")
+            if not re.fullmatch(r"\d{1,20}", cid):
+                continue
+            items.append({
+                "id": cid, "title": str(ch.get("title") or f"章节 {cid}"),
+                "state": "pending", "cmt_done": 0, "cmt_total": 0, "err": None,
+            })
+        if not items:
+            raise BadRequest("no valid chapters")
+        task = {
+            "id": "bt_" + uuid.uuid4().hex[:10],
+            "book_id": str(book_id),
+            "book_title": book_title or f"书号 {book_id}",
+            "label": label or f"批量 {len(items)} 章",
+            "comment_mode": comment_mode,
+            "comment_min_count": int(comment_min_count),
+            "state": "paused" if self._batch_paused else "queued",
+            "chapters": items,
+            "ch_done": 0, "ch_failed": 0, "ch_total": len(items),
+            "cmt_done": 0, "cmt_total": 0,
+            "active_chapters": [],
+            "last_error": None,
+            "updated_at": int(time.time()),
+        }
+        self._batch_tasks.insert(0, task)
+        self._save_batch_state()
+        self._job_event.set()
+        return {k: v for k, v in task.items() if k != "chapters"}
+
+    def _find_batch(self, task_id: str) -> tuple[dict[str, Any], int]:
+        for idx, t in enumerate(self._batch_tasks):
+            if t["id"] == task_id:
+                return t, idx
+        raise NotFound("task not found")
+
+    def batch_pause(self, task_id: str) -> None:
+        t, _ = self._find_batch(task_id)
+        t["state"] = "paused"
+        for jid, lease in list(self._leases.items()):
+            if lease["task"] is t:
+                lease["ch_item"]["state"] = "pending"
+                self._leases.pop(jid, None)
+        self._save_batch_state()
+
+    def batch_resume(self, task_id: str) -> None:
+        t, _ = self._find_batch(task_id)
+        self._batch_paused = False
+        self._batch_captcha = False
+        if t["state"] == "paused":
+            t["state"] = "queued"
+        self._save_batch_state()
+        self._job_event.set()
+
+    def batch_retry(self, task_id: str) -> int:
+        t, _ = self._find_batch(task_id)
+        cnt = 0
+        for ch in t.get("chapters") or []:
+            if ch.get("state") == "failed":
+                ch["state"] = "pending"
+                ch["err"] = None
+                cnt += 1
+        if cnt > 0 or t["state"] in ("failed", "partial"):
+            self._batch_paused = False
+            self._batch_captcha = False
+            t["last_error"] = None
+            t["state"] = "queued"
+            self._recompute_task(t)
+            self._save_batch_state()
+            self._job_event.set()
+        return cnt
+
+    def batch_delete(self, task_id: str) -> None:
+        t, idx = self._find_batch(task_id)
+        for jid, lease in list(self._leases.items()):
+            if lease["task"] is t:
+                self._leases.pop(jid, None)
+        self._batch_tasks.pop(idx)
+        self._save_batch_state()
+
+    def batch_pause_all(self) -> None:
+        self._batch_paused = True
+        for lease in self._leases.values():
+            lease["ch_item"]["state"] = "pending"
+        self._leases.clear()
+        for t in self._batch_tasks:
+            if t["state"] in ("queued", "running"):
+                t["state"] = "paused"
+        self._save_batch_state()
+
+    def batch_resume_all(self) -> None:
+        self._batch_paused = False
+        self._batch_captcha = False
+        for t in self._batch_tasks:
+            if t["state"] == "paused":
+                t["state"] = "queued"
+        self._save_batch_state()
+        self._job_event.set()
+
+    def batch_retry_all(self) -> int:
+        total = 0
+        for t in self._batch_tasks:
+            for ch in t.get("chapters") or []:
+                if ch.get("state") == "failed":
+                    ch["state"] = "pending"
+                    ch["err"] = None
+                    total += 1
+            if t["state"] in ("failed", "partial"):
+                t["last_error"] = None
+                t["state"] = "queued"
+                self._recompute_task(t)
+        if total > 0:
+            self._batch_paused = False
+            self._batch_captcha = False
+            self._save_batch_state()
+            self._job_event.set()
+        return total
+
+    def batch_clear_finished(self) -> None:
+        self._batch_tasks = [t for t in self._batch_tasks if t["state"] != "done"]
+        self._save_batch_state()
+
+    def batch_pull(self, book_id: str, chapter_ids: list[str]) -> dict[str, Any]:
+        """Bulk-return cached chapters and all their cached comments from Mac disk in ONE response."""
+        self._check_id(book_id)
+        chapters: list[dict[str, Any]] = []
+        comments: dict[str, dict[str, Any]] = {}
+        for cid in chapter_ids[:20]:
+            cid = str(cid)
+            if not re.fullmatch(r"\d{1,20}", cid):
+                continue
+            ch = self._cached(("ch", book_id, cid), 86400 * 30)
+            if not ch:
+                continue
+            chapters.append(ch)
+            # Collect all cached comments for this chapter from disk/mem
+            ch_cmts: dict[str, Any] = {}
+            segs = [-1] + [int(p["index"]) for p in ch.get("paragraphs") or [] if int(p.get("review_count") or 0) > 0]
+            for seg in segs:
+                cm = self._cached(("cm", book_id, cid, seg, 1), 86400 * 30)
+                if cm:
+                    ch_cmts[str(seg)] = cm
+            if ch_cmts:
+                comments[cid] = ch_cmts
+        return {"book_id": book_id, "chapters": chapters, "comments": comments}
+
+    # ------------------------------------------------------------ foreground Kindle requests
+    async def run(self, kind: str, first: Step, next_step: NextStep) -> list[dict[str, Any]]:
+        if not self.agent_online:
+            raise AgentOffline("浏览器脚本未连接:请在 Mac 浏览器里打开起点网页并启用油猴脚本")
+        async with self._lock:
+            job = Job(kind, first, next_step)
+            job.current = first
+            job.deadline = time.time() + self.s.job_timeout
+            self.job = job
+            self._job_event.set()
+            try:
+                while True:
+                    remaining = job.deadline - time.time()
+                    if remaining <= 0:
+                        raise Upstream("等待浏览器响应超时(若出现验证码请在浏览器中手动完成)")
+                    try:
+                        return await asyncio.wait_for(asyncio.shield(job.future), timeout=min(remaining, 1.0))
+                    except asyncio.TimeoutError:
+                        continue
+            finally:
+                self.job = None
+
+    async def shelf(self, refresh: bool = False) -> list[dict[str, Any]]:
+        if (hit := self._cached(("shelf",), 300, refresh)) is not None:
+            return hit
+        res = await self.run("shelf", {"kind": "shelf", "url": "https://my.qidian.com/bookcase/"}, lambda r: None)
+        p = res[0]
+        books = parsers.parse_shelf(p["booklist"]) if p.get("booklist") else []
+        books = books or parsers.parse_shelf_html(p.get("html") or "<html></html>")
+        return self._store(("shelf",), books)
+
+    async def toc(self, book_id: str, refresh: bool = False) -> dict[str, Any]:
+        self._check_id(book_id)
+        if (hit := self._cached(("toc", book_id), 1800, refresh)) is not None:
+            return hit
+
+        def nxt(results):
+            if len(results) == 1:
+                toc = parsers.parse_toc(results[0]["html"])
+                if not toc["volumes"]:
+                    raise NotFound("未解析到目录")
+                if self.s.check_subscribe and any(v["is_vip"] for v in toc["volumes"]):
+                    return {"kind": "subscribe", "url": f"https://book.qidian.com/subscribe/{book_id}"}
+            return None
+
+        res = await self.run("toc", {"kind": "toc", "url": f"https://www.qidian.com/book/{book_id}/"}, nxt)
+        toc = parsers.parse_toc(res[0]["html"])
+        if len(res) > 1:
+            toc = parsers.merge_subscriptions(toc, parsers.parse_subscribed_ids(res[1]["html"]))
+        elif not self.s.check_subscribe:
+            for v in toc["volumes"]:
+                for ch in v["chapters"]:
+                    ch["subscribed"] = True
+        toc["book_id"] = book_id
+        return self._store(("toc", book_id), toc)
+
+    async def chapter(self, book_id: str, chapter_id: str, refresh: bool = False) -> dict[str, Any]:
+        self._check_id(book_id, chapter_id)
+        if (hit := self._cached(("ch", book_id, chapter_id), 86400 * 7, refresh)) is not None:
+            return hit
+        step = {"kind": "chapter", "url": f"https://www.qidian.com/chapter/{book_id}/{chapter_id}/"}
+        res = await self.run("chapter", step, lambda r: None)
+        ch_obj, _, _ = self._process_chapter_payload(book_id, chapter_id, res[0])
+        return ch_obj
+
+    async def comments(self, book_id: str, chapter_id: str, segment: int, page_no: int, refresh: bool = False) -> dict[str, Any]:
+        self._check_id(book_id, chapter_id)
+        if page_no < 1:
+            raise BadRequest("page must be >= 1")
+        key = ("cm", book_id, chapter_id, segment, page_no)
+        if (hit := self._cached(key, 86400 * 7, refresh)) is not None:
+            return hit
+        step = {"kind": "comments", "url": f"https://www.qidian.com/chapter/{book_id}/{chapter_id}/",
+                "segment": segment, "page": page_no}
+        res = await self.run("comments", step, lambda r: None)
+        lists = res[0].get("reviewlists") or []
+        if len(lists) < page_no:
+            return {"segment": segment, "page": page_no, "total": 0, "has_more": False, "comments": []}
+        return self._store(key, parsers.parse_review_list(lists[page_no - 1], segment, page_no))
+
+    @staticmethod
+    def _check_id(*ids: str) -> None:
+        for i in ids:
+            if not re.fullmatch(r"\d{1,20}", i or ""):
+                raise BadRequest(f"非法 id: {i!r}")

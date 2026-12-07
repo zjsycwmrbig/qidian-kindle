@@ -1,0 +1,128 @@
+import asyncio
+
+import pytest
+from fastapi.testclient import TestClient
+
+from qidian_bridge.app import create_app
+from qidian_bridge.config import Settings
+from qidian_bridge.relay import Relay
+
+SHELF_JSON = {"data": {"listInfo": [{"bid": 1, "bName": "书", "bAuth": "作"}]}}
+
+
+def make(**kw):
+    s = Settings(token="t", min_nav_interval=0, job_timeout=5, **kw)
+    return s, Relay(s)
+
+
+def test_agent_offline_and_auth():
+    s, rl = make()
+    c = TestClient(create_app(s, rl))
+    assert c.get("/health").status_code == 401
+    h = {"X-Token": "t"}
+    assert c.get("/health", headers=h).json()["agent_online"] is False
+    r = c.get("/shelf", headers=h)
+    assert r.status_code == 503 and r.json()["error"] == "agent_offline"
+
+
+@pytest.mark.asyncio
+async def test_shelf_roundtrip_and_cache():
+    s, rl = make()
+    await rl.agent_job()  # agent heartbeat -> online
+
+    async def agent():
+        for _ in range(50):
+            await asyncio.sleep(0.05)
+            j = await rl.agent_job()
+            if not j["idle"]:
+                assert j["step"]["kind"] == "shelf"
+                assert rl.agent_navigate(j["job_id"])["ok"]
+                rl.agent_result(j["job_id"], True, {"booklist": SHELF_JSON, "html": ""}, None)
+                return
+
+    t = asyncio.create_task(agent())
+    books = await rl.shelf()
+    await t
+    assert books[0]["book_id"] == "1"
+    assert await rl.shelf() == books  # served from cache, no agent needed
+
+
+@pytest.mark.asyncio
+async def test_disk_cache_and_force_refresh(tmp_path):
+    s = Settings(cache_dir=tmp_path, min_nav_interval=0, job_timeout=5)
+    rl1 = Relay(s)
+    rl1._store(("shelf",), [{"book_id": "99", "title": "disk"}])
+    # New Relay instance reads from disk cache even when agent is offline
+    rl2 = Relay(s)
+    assert (await rl2.shelf())[0]["book_id"] == "99"
+    # refresh=True bypasses disk cache and fails with AgentOffline when agent is offline
+    with pytest.raises(Exception) as exc:
+        await rl2.shelf(refresh=True)
+    assert "agent_offline" in str(getattr(exc.value, "code", ""))
+
+
+@pytest.mark.asyncio
+async def test_multi_tab_batch_and_pull(tmp_path):
+    s = Settings(token="t", cache_dir=tmp_path, min_nav_interval=0, job_timeout=5)
+    rl = Relay(s)
+    c = TestClient(create_app(s, rl))
+    h = {"X-Token": "t"}
+    r = c.post("/batch/tasks", headers=h, json={
+        "book_id": "101", "book_title": "测试书", "label": "2章",
+        "chapters": [{"id": "1001", "title": "c1"}, {"id": "1002", "title": "c2"}],
+        "comment_mode": "hot_or_count", "comment_min_count": 10,
+    })
+    assert r.status_code == 200
+    # Two browser tabs pull DIFFERENT chapters concurrently!
+    j1 = await rl.agent_job(0, worker_id="tab1")
+    j2 = await rl.agent_job(0, worker_id="tab2")
+    assert not j1["idle"] and not j2["idle"]
+    assert j1["step"]["url"] != j2["step"]["url"]
+    assert j1["step"]["comment_filter"] == {"mode": "hot_or_count", "min_count": 10}
+    ch_html = "<html><body><main><h1>c1</h1><p><span class='content-text' data-index='1'>正文</span></p></main></body></html>"
+    cmt_json = {"data": {"total": 1, "list": [{"reviewId": 9, "nickName": "u", "content": "赞", "likeCount": 5}]}}
+    rl.agent_result(j1["job_id"], True, {
+        "html": ch_html,
+        "reviewsummary": {"data": {"total": 12, "list": [{"segmentId": 1, "reviewNum": 12, "isHotSegment": 1}]}},
+        "comments": {"1": [cmt_json]}, "comments_expected": 1,
+    }, None, worker_id="tab1")
+    # Pull returns chapter + bundled comment in ONE request
+    pulled = c.post("/batch/pull", headers=h, json={"book_id": "101", "chapter_ids": ["1001", "1002"]}).json()
+    assert len(pulled["chapters"]) == 1 and pulled["chapters"][0]["paragraphs"][0]["is_hot"] is True
+    assert pulled["comments"]["1001"]["1"]["comments"][0]["user"] == "u"
+
+
+@pytest.mark.asyncio
+async def test_navigate_throttle():
+    s = Settings(min_nav_interval=30, job_timeout=5)
+    rl = Relay(s)
+    await rl.agent_job()
+    task = asyncio.create_task(rl.toc("123"))
+    await asyncio.sleep(0.1)
+    j = await rl.agent_job()
+    assert rl.agent_navigate(j["job_id"])["ok"]
+    assert rl.agent_navigate(j["job_id"])["ok"] is False  # second navigation must wait
+    task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_agent_log_and_failover(tmp_path):
+    s = Settings(token="t", cache_dir=tmp_path, min_nav_interval=0, job_timeout=5)
+    rl = Relay(s)
+    c = TestClient(create_app(s, rl))
+    r = c.post("/agent/log", headers={"X-Token": "t"}, json={
+        "worker_id": "w1", "level": "warn", "event": "bubble_miss", "msg": "seg=103", "url": "https://www.qidian.com/x",
+    })
+    assert r.status_code == 200 and r.json()["ok"]
+    task = asyncio.create_task(rl.shelf(refresh=True))
+    await asyncio.sleep(0.05)
+    j1 = await rl.agent_job(0, worker_id="tab_dead")
+    assert not j1["idle"]
+    # While tab_dead is fresh, tab_live shouldn't steal the job
+    assert (await rl.agent_job(0, worker_id="tab_live"))["idle"]
+    # Simulate tab_dead silent > 25s -> tab_live takes over
+    rl.job.last_worker_activity -= 30
+    j2 = await rl.agent_job(0, worker_id="tab_live")
+    assert not j2["idle"] and j2["job_id"] == j1["job_id"]
+    rl.agent_result(j2["job_id"], True, {"booklist": SHELF_JSON, "html": ""}, None, worker_id="tab_live")
+    assert (await task)[0]["book_id"] == "1"

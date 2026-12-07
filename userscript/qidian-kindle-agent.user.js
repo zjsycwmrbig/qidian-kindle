@@ -1,0 +1,721 @@
+// ==UserScript==
+// @name         Qidian → Kindle Bridge Agent
+// @namespace    https://github.com/zjsycwmrbig/qidian-kindle
+// @version      0.3.5
+// @description  多标签页并行工作模式：在你自己登录的起点网页中按桥接服务分发抓取书架/目录/正文/筛选后的热评与段评，轻量抑制抽屉渲染以防卡顿死机，诊断日志直写本地桥接日志，遇验证码仅上报。
+// @license      MIT
+// @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
+// @supportURL   https://github.com/zjsycwmrbig/qidian-kindle/issues
+// @updateURL    https://raw.githubusercontent.com/zjsycwmrbig/qidian-kindle/main/userscript/qidian-kindle-agent.user.js
+// @downloadURL  https://raw.githubusercontent.com/zjsycwmrbig/qidian-kindle/main/userscript/qidian-kindle-agent.user.js
+// @match        https://www.qidian.com/*
+// @match        https://my.qidian.com/*
+// @match        https://book.qidian.com/*
+// @run-at       document-start
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @grant        GM_openInTab
+// @grant        unsafeWindow
+// @connect      *
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const POLL_MS = 2500;
+  const READY_TIMEOUT_MS = 30000;
+
+  // Per-tab persistent worker_id (survives navigation within the same tab so multi-tab leases stay bound).
+  let WORKER_ID = '';
+  try {
+    WORKER_ID = sessionStorage.getItem('qdk_wid') || '';
+    if (!WORKER_ID) {
+      WORKER_ID = 'w' + Math.random().toString(36).slice(2, 6);
+      sessionStorage.setItem('qdk_wid', WORKER_ID);
+    }
+  } catch (e) {
+    WORKER_ID = 'w' + Math.random().toString(36).slice(2, 6);
+  }
+
+  const cfg = {
+    get base() { return GM_getValue('bridge', 'http://127.0.0.1:8765'); },
+    get token() { return GM_getValue('token', ''); },
+  };
+  GM_registerMenuCommand('设置桥接地址', () => {
+    const v = prompt('桥接服务地址(Mac 局域网 IP:端口)', cfg.base);
+    if (v) GM_setValue('bridge', v.replace(/\/+$/, ''));
+  });
+  GM_registerMenuCommand('设置 Token', () => {
+    const v = prompt('Token(与服务端 QD_AGENT_TOKEN/QD_TOKEN 一致,没有则留空)', cfg.token);
+    if (v !== null) GM_setValue('token', v);
+  });
+  function openWorkerTab() {
+    if (typeof GM_openInTab === 'function') {
+      GM_openInTab('https://www.qidian.com/', { active: false, insert: true });
+    } else {
+      window.open('https://www.qidian.com/', '_blank');
+    }
+  }
+  GM_registerMenuCommand('新建并行工作标签页 (+1)', openWorkerTab);
+
+  // ---- capture the page's own XHR/fetch responses (read-only) + event-driven waiters
+  const norm = (u) => { const a = new URL(u, location.href); return a.host + a.pathname.replace(/\/+$/, ''); };
+  const captured = { url: norm(location.href), booklist: null, reviewsummary: null, reviewlists: new Map() };
+  const segWaiters = new Map(); // seg -> [resolveFn, ...]
+
+  // ---- lightweight ring-buffer + bridge log shipper (no DevTools required)
+  const LOG_MAX = 150;
+  let logBuf = [];
+  try { logBuf = JSON.parse(sessionStorage.getItem('qdk_logs') || '[]') || []; } catch (e) { logBuf = []; }
+  function alog(level, event, msg, ship = true) {
+    const d = new Date();
+    const ts = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}.${String(d.getMilliseconds()).padStart(3, '0')}`;
+    const line = `${ts} [${WORKER_ID}] ${level.toUpperCase()} ${event}: ${msg}`;
+    logBuf.push(line);
+    if (logBuf.length > LOG_MAX) logBuf = logBuf.slice(-LOG_MAX);
+    try { sessionStorage.setItem('qdk_logs', JSON.stringify(logBuf)); } catch (e) { /* noop */ }
+    if (ship || level === 'warn' || level === 'error') {
+      try {
+        GM_xmlhttpRequest({
+          method: 'POST', url: cfg.base + '/agent/log', timeout: 4000,
+          headers: { 'Content-Type': 'application/json', 'X-Token': cfg.token },
+          data: JSON.stringify({ worker_id: WORKER_ID, level, event, msg, url: location.href }),
+        });
+      } catch (e) { /* noop */ }
+    }
+  }
+  function showLogViewer() {
+    if (!document.body) return;
+    let ov = document.getElementById('qdk-log-modal');
+    if (ov) { ov.remove(); return; }
+    ov = document.createElement('div');
+    ov.id = 'qdk-log-modal';
+    ov.style.cssText = 'position:fixed;right:12px;bottom:48px;width:540px;max-width:92vw;max-height:60vh;z-index:2147483647;background:#161616;color:#eee;border:1px solid #444;border-radius:8px;padding:10px;font:12px/1.45 monospace;display:flex;flex-direction:column;gap:8px;box-shadow:0 4px 18px rgba(0,0,0,0.45);';
+    const bar = document.createElement('div');
+    bar.style.cssText = 'display:flex;justify-content:space-between;align-items:center;';
+    bar.innerHTML = `<span>插件诊断日志 (${logBuf.length})</span>`;
+    const btns = document.createElement('div');
+    btns.style.cssText = 'display:flex;gap:6px;';
+    const mkBtn = (txt, fn) => {
+      const b = document.createElement('button');
+      b.textContent = txt;
+      b.style.cssText = 'padding:2px 8px;border:1px solid #666;border-radius:4px;background:#2a2a2a;color:#fff;cursor:pointer;font-size:11px;';
+      b.onclick = fn;
+      return b;
+    };
+    const pre = document.createElement('pre');
+    pre.style.cssText = 'margin:0;overflow:auto;flex:1;white-space:pre-wrap;word-break:break-all;background:#0d0d0d;padding:8px;border-radius:4px;';
+    pre.textContent = logBuf.slice().reverse().join('\n') || '暂无日志';
+    btns.appendChild(mkBtn('复制', () => {
+      try { navigator.clipboard.writeText(logBuf.join('\n')); } catch (e) { /* noop */ }
+    }));
+    btns.appendChild(mkBtn('清空', () => {
+      logBuf = [];
+      try { sessionStorage.removeItem('qdk_logs'); } catch (e) { /* noop */ }
+      pre.textContent = '已清空';
+    }));
+    btns.appendChild(mkBtn('关闭', () => ov.remove()));
+    bar.appendChild(btns);
+    ov.appendChild(bar);
+    ov.appendChild(pre);
+    document.body.appendChild(ov);
+  }
+  GM_registerMenuCommand('查看/复制插件日志', showLogViewer);
+
+  function resetCapturedIfNavigated() {
+    const cur = norm(location.href);
+    if (captured.url !== cur) {
+      captured.url = cur;
+      captured.booklist = null;
+      captured.reviewsummary = null;
+      captured.reviewlists.clear();
+      segWaiters.clear();
+    }
+  }
+
+  function notifySeg(seg, res) {
+    const q = segWaiters.get(seg);
+    if (!q || q.length === 0) return;
+    segWaiters.delete(seg);
+    for (const fn of q) { try { fn(res); } catch (e) { /* noop */ } }
+  }
+
+  function waitSeg(seg, timeoutMs = 8000) {
+    const hit = captured.reviewlists.get(seg);
+    if (hit && hit.length > 0) return Promise.resolve({ ok: true, json: hit[0] });
+    return new Promise((resolve) => {
+      let done = false;
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        resolve({ ok: false, reason: 'timeout' });
+      }, timeoutMs);
+      const cb = (res) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(res);
+      };
+      if (!segWaiters.has(seg)) segWaiters.set(seg, []);
+      segWaiters.get(seg).push(cb);
+    });
+  }
+
+  function record(url, text, httpStatus = 200) {
+    resetCapturedIfNavigated();
+    try {
+      if (url.includes('/webcommon/bookshelf/booklist')) {
+        if (text) captured.booklist = JSON.parse(text);
+      } else if (url.includes('/chapterreview/reviewsummary')) {
+        if (text) captured.reviewsummary = JSON.parse(text);
+      } else if (url.includes('/chapterreview/reviewlist')) {
+        const m = /segmentId=(-?\d+)/.exec(url);
+        const seg = m ? +m[1] : null;
+        if (httpStatus === 0 || httpStatus >= 400) {
+          alog('warn', 'xhr_http_err', `seg=${seg} status=${httpStatus}`, true);
+          if (seg !== null) notifySeg(seg, { ok: false, reason: `http_${httpStatus}` });
+          return;
+        }
+        const json = JSON.parse(text);
+        if (json && typeof json.code === 'number' && json.code !== 0) {
+          alog('warn', 'xhr_api_err', `seg=${seg} code=${json.code} msg=${json.msg || ''}`, true);
+          if (seg !== null) notifySeg(seg, { ok: false, reason: `api_${json.code}:${json.msg || ''}` });
+          return;
+        }
+        if (seg !== null) {
+          const pm = /[?&]page=(\d+)/.exec(url);
+          const pno = pm ? +pm[1] : 1;
+          if (!captured.reviewlists.has(seg)) captured.reviewlists.set(seg, []);
+          const arr = captured.reviewlists.get(seg);
+          arr[pno - 1] = json;
+          notifySeg(seg, { ok: true, json });
+        }
+      }
+    } catch (e) {
+      if (url.includes('/chapterreview/reviewlist')) {
+        const m = /segmentId=(-?\d+)/.exec(url);
+        if (m) notifySeg(+m[1], { ok: false, reason: 'parse_error' });
+      }
+    }
+  }
+
+  function readXhrText(xhr) {
+    try {
+      if (xhr.responseType === '' || xhr.responseType === 'text') return xhr.responseText || '';
+      if (xhr.responseType === 'json' && xhr.response) return JSON.stringify(xhr.response);
+    } catch (e) { /* noop */ }
+    return '';
+  }
+
+  const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+  const hookedXhr = new WeakSet();
+  const hookStats = { xhrOpen: 0, xhrSend: 0, fetch: 0, respProto: 0, matched: 0 };
+
+  function attachXhrListeners(xhr, fallbackUrl) {
+    if (hookedXhr.has(xhr)) return;
+    hookedXhr.add(xhr);
+    const getUrl = () => String(xhr.responseURL || xhr._qdkUrl || fallbackUrl || '');
+    xhr.addEventListener('load', () => {
+      const u = getUrl();
+      if (u.includes('chapterreview') || u.includes('booklist')) {
+        hookStats.matched++;
+        record(u, readXhrText(xhr), xhr.status || 200);
+      }
+    });
+    xhr.addEventListener('abort', () => {
+      const u = getUrl();
+      if (u.includes('/chapterreview/reviewlist')) record(u, '', 0);
+    });
+    xhr.addEventListener('error', () => {
+      const u = getUrl();
+      if (u.includes('/chapterreview/reviewlist')) record(u, '', 599);
+    });
+  }
+
+  // Layer 1: XHR open + send (even if probev3.js replaces open, send + native responseURL still captures!)
+  const origOpen = W.XMLHttpRequest.prototype.open;
+  W.XMLHttpRequest.prototype.open = function (method, url) {
+    hookStats.xhrOpen++;
+    this._qdkUrl = String(url || '');
+    attachXhrListeners(this, this._qdkUrl);
+    return origOpen.apply(this, arguments);
+  };
+  const origSend = W.XMLHttpRequest.prototype.send;
+  W.XMLHttpRequest.prototype.send = function () {
+    hookStats.xhrSend++;
+    attachXhrListeners(this, this._qdkUrl || '');
+    return origSend.apply(this, arguments);
+  };
+
+  // Layer 2: fetch wrapper
+  const origFetch = W.fetch;
+  if (origFetch) {
+    W.fetch = function (input) {
+      hookStats.fetch++;
+      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      return origFetch.apply(this, arguments).then((resp) => {
+        try {
+          const u = (resp && resp.url) || url;
+          if (u.includes('chapterreview') || u.includes('booklist')) {
+            hookStats.matched++;
+            resp.clone().text().then((t) => record(u, t, resp.status));
+          }
+        } catch (e) { /* noop */ }
+        return resp;
+      }, (err) => {
+        if (url.includes('/chapterreview/reviewlist')) record(url, '', 0);
+        throw err;
+      });
+    };
+  }
+
+  // Layer 3: Response.prototype.json / text (survives even if window.fetch is replaced after document-start!)
+  if (W.Response && W.Response.prototype) {
+    const origRespJson = W.Response.prototype.json;
+    if (origRespJson) {
+      W.Response.prototype.json = function () {
+        const u = String(this.url || '');
+        const st = this.status || 200;
+        const p = origRespJson.apply(this, arguments);
+        if (u.includes('chapterreview') || u.includes('booklist')) {
+          hookStats.respProto++;
+          p.then((data) => {
+            try { record(u, JSON.stringify(data), st); } catch (e) { /* noop */ }
+          }, () => {});
+        }
+        return p;
+      };
+    }
+    const origRespText = W.Response.prototype.text;
+    if (origRespText) {
+      W.Response.prototype.text = function () {
+        const u = String(this.url || '');
+        const st = this.status || 200;
+        const p = origRespText.apply(this, arguments);
+        if (u.includes('chapterreview') || u.includes('booklist')) {
+          hookStats.respProto++;
+          p.then((txt) => {
+            try { record(u, txt, st); } catch (e) { /* noop */ }
+          }, () => {});
+        }
+        return p;
+      };
+    }
+  }
+
+  // ---- bridge HTTP
+  function api(method, path, body, timeout = 15000) {
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method, url: cfg.base + path, timeout,
+        headers: { 'Content-Type': 'application/json', 'X-Token': cfg.token },
+        data: body ? JSON.stringify(body) : undefined,
+        onload: (r) => { try { resolve(JSON.parse(r.responseText)); } catch (e) { reject(e); } },
+        onerror: reject, ontimeout: () => reject(new Error('timeout')),
+      });
+    });
+  }
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const nextFrame = () => new Promise((r) => {
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => setTimeout(r, 0));
+    else setTimeout(r, 16);
+  });
+  const onTarget = (stepUrl) => norm(stepUrl) === norm(location.href);
+
+  const isVisible = (el) => {
+    if (!el) return false;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 50 && r.height > 50;
+  };
+
+  const hasCaptcha = () => {
+    if (document.readyState === 'loading') return false;
+    if (document.querySelector('#shelfTable, .catalog-volume, main p, header, .header, .nav-wrap')) return false;
+    const txt = (document.body && document.body.innerText || '').trim();
+    if (txt.includes('拖动下方滑块完成拼图') || txt.includes('安全验证')) return true;
+    if (txt.length > 300) return false;
+    const el = document.querySelector('iframe[src*="captcha"], #tcaptcha_iframe');
+    return isVisible(el);
+  };
+
+  // Lightweight CSS mode injected only during bulk comment capture to stop drawer animations,
+  // avatar decoding, and backdrop-filter/box-shadow GPU thrashing that freezes tabs.
+  let batchStyleEl = null;
+  function setBatchLiteMode(on) {
+    if (on) {
+      if (batchStyleEl || !document.head) return;
+      batchStyleEl = document.createElement('style');
+      batchStyleEl.id = 'qdk-batch-lite';
+      batchStyleEl.textContent = [
+        '*, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }',
+        '[class*="drawer"] img, [class*="review"] img, [class*="comment"] img, [class*="avatar"] { display: none !important; }',
+        '[class*="drawer"], [class*="modal"], [class*="popup"] { backdrop-filter: none !important; box-shadow: none !important; }',
+      ].join('\n');
+      document.head.appendChild(batchStyleEl);
+    } else if (batchStyleEl) {
+      batchStyleEl.remove();
+      batchStyleEl = null;
+    }
+  }
+
+  let badgeWrap = null;
+  let badgeTxt = null;
+  function setBadge(text, warn) {
+    if (!document.body) return;
+    if (!badgeWrap) {
+      badgeWrap = document.createElement('div');
+      badgeWrap.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:2147483647;display:flex;align-items:center;gap:8px;padding:5px 10px;border-radius:6px;font:12px/1.4 sans-serif;color:#fff;background:rgba(20,20,20,0.82);';
+      badgeTxt = document.createElement('span');
+      const addBtn = document.createElement('button');
+      addBtn.textContent = '+工作页';
+      addBtn.title = '打开一个并行工作标签页以加速批量缓存';
+      addBtn.style.cssText = 'padding:1px 6px;border:1px solid rgba(255,255,255,0.5);border-radius:4px;background:transparent;color:#fff;font-size:11px;cursor:pointer;';
+      addBtn.onclick = openWorkerTab;
+      const logBtn = document.createElement('button');
+      logBtn.textContent = '日志';
+      logBtn.title = '查看或复制插件诊断日志（无需开控制台）';
+      logBtn.style.cssText = 'padding:1px 6px;border:1px solid rgba(255,255,255,0.4);border-radius:4px;background:transparent;color:#fff;font-size:11px;cursor:pointer;';
+      logBtn.onclick = showLogViewer;
+      badgeWrap.appendChild(badgeTxt);
+      badgeWrap.appendChild(addBtn);
+      badgeWrap.appendChild(logBtn);
+      document.body.appendChild(badgeWrap);
+    }
+    badgeTxt.textContent = `Kindle[${WORKER_ID}]: ${text}`;
+    badgeWrap.style.background = warn ? 'rgba(200,40,40,0.92)' : 'rgba(20,20,20,0.82)';
+  }
+
+  async function waitFor(pred, timeout = READY_TIMEOUT_MS) {
+    const end = Date.now() + timeout;
+    while (Date.now() < end) {
+      const v = pred();
+      if (v) return v;
+      await sleep(200);
+    }
+    return pred();
+  }
+  const html = () => document.documentElement.outerHTML;
+
+  function findCommentBubble(seg) {
+    if (seg === -1) {
+      const direct = document.querySelector(
+        '[data-index="-1"], [class*="chapter-review"], [class*="chapterReview"], main h1 [class*="review"], main h1 + [class*="review"]'
+      );
+      if (direct) return direct;
+      const main = document.querySelector('main');
+      if (main) {
+        const h1 = main.querySelector('h1');
+        if (h1) {
+          // 1) Badge embedded inside <h1> (e.g. <h1>第一千五百四十二章 一界<span>104</span></h1>)
+          for (const el of h1.querySelectorAll('span, a, button')) {
+            const t = (el.textContent || '').trim();
+            if (/^(\d+\+?|章评\d*)$/.test(t)) return el;
+          }
+          // 2) Sibling / parent container near <h1>
+          const scope = (h1.parentElement && h1.parentElement.parentElement) || h1.parentElement || main;
+          for (const el of scope.querySelectorAll('a, button, span, div')) {
+            if (el === h1 || el.contains(h1)) continue;
+            const t = (el.textContent || '').trim();
+            if (/^(\d+\+?|章评\d*|讨论热烈.*)$/.test(t)) {
+              const cur = getComputedStyle(el).cursor;
+              if (cur === 'pointer' || el.tagName === 'BUTTON' || el.tagName === 'A' || el.closest('a, button')) {
+                return el;
+              }
+            }
+          }
+        }
+      }
+      return null;
+    }
+    const direct = document.querySelector(
+      `main p span.review[data-index="${seg}"], main p [class*="review"][data-index="${seg}"], main p span.content-text[data-index="${seg}"] ~ span.review, main p span.content-text[data-index="${seg}"] ~ [class*="review"], [data-index="${seg}"].review`
+    );
+    if (direct) return direct;
+    const anchor = document.querySelector(`main p [data-index="${seg}"], [data-index="${seg}"]`);
+    if (anchor) {
+      const box = anchor.closest('p') || anchor.parentElement;
+      if (box) {
+        const sib = box.querySelector('[class*="review"], span:not(.content-text)');
+        if (sib && sib !== anchor) return sib;
+      }
+    }
+    return null;
+  }
+
+  // Close open Qidian drawer or guide popup ("指南") so it never intercepts clicks or accumulates DOM nodes.
+  function dismissOverlays() {
+    try {
+      const closeBtn = document.querySelector('[class*="drawer"] button[class*="close"], [class*="comment"] button[class*="close"], button[aria-label="Close"], button[aria-label="关闭"]');
+      if (closeBtn && isVisible(closeBtn)) {
+        closeBtn.click();
+        return;
+      }
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', keyCode: 27, bubbles: true }));
+    } catch (e) { /* noop */ }
+  }
+
+  function triggerClick(el) {
+    if (!el) return;
+    try {
+      el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: W }));
+    } catch (e) {
+      el.click();
+    }
+  }
+
+  function pickFilteredSegments(summary, filter) {
+    if (!filter || filter.mode === 'none') return [];
+    const mode = filter.mode || 'hot_or_count';
+    const minCount = Number(filter.min_count || 10);
+    const list = (summary && summary.data && summary.data.list) || [];
+    const picked = [];
+    for (const item of list) {
+      const seg = Number(item.segmentId);
+      const cnt = Number(item.reviewNum || 0);
+      const isHot = Boolean(item.isHotSegment || item.isHotComment);
+      if (cnt <= 0) continue;
+      const ok = mode === 'all'
+        || (mode === 'hot' && isHot)
+        || (mode === 'count' && cnt >= minCount)
+        || (mode === 'hot_or_count' && (isHot || cnt >= minCount));
+      if (ok) picked.push({ seg, cnt });
+    }
+    picked.sort((a, b) => (a.seg === -1 ? -1 : b.seg === -1 ? 1 : b.cnt - a.cnt));
+    return picked.map((x) => x.seg);
+  }
+
+  async function clickAndCaptureComments(seg, maxPage) {
+    resetCapturedIfNavigated();
+    const cached = () => (captured.reviewlists.get(seg) || []).filter(Boolean);
+    if (cached().length === 0) {
+      const el = await waitFor(() => findCommentBubble(seg), 6000);
+      if (!el) {
+        const pN = document.querySelectorAll('main p').length;
+        const revN = document.querySelectorAll('main [class*="review"], main span.review').length;
+        let extra = '';
+        if (seg === -1) {
+          const h1 = document.querySelector('main h1');
+          extra = h1 ? ` h1=${h1.outerHTML.slice(0, 160)}` : ' h1=none';
+        }
+        const msg = `未找到评论气泡 seg=${seg} p=${pN} rev=${revN} sum=${!!captured.reviewsummary}${extra}`;
+        alog('warn', 'bubble_miss', msg, true);
+        throw new Error(msg);
+      }
+      let res = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) {
+          dismissOverlays();
+          await sleep(250);
+          try { el.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch (e) { /* noop */ }
+        }
+        const t0 = Date.now();
+        const p = waitSeg(seg, 6500);
+        triggerClick(el);
+        res = await p;
+        if (res && res.ok) {
+          alog('info', 'cmt_ok', `seg=${seg} ms=${Date.now() - t0} attempt=${attempt + 1}`);
+          break;
+        }
+        alog('warn', 'cmt_retry', `seg=${seg} attempt=${attempt + 1} reason=${res ? res.reason : 'none'} tag=${el.tagName}.${el.className} hooks=${hookStats.xhrOpen}/${hookStats.xhrSend}/${hookStats.fetch}/${hookStats.respProto}/m=${hookStats.matched}`, true);
+        if (res && res.reason && res.reason.startsWith('api_')) {
+          throw new Error(`评论接口返回 ${res.reason} segment=${seg}`);
+        }
+      }
+      if (!res || !res.ok) {
+        throw new Error(`未获取到评论 segment=${seg} (${res ? res.reason : 'unknown'})`);
+      }
+    }
+    for (let p = 2; p <= (maxPage || 1); p++) {
+      const n = cached().length;
+      for (const e of document.querySelectorAll('[class*="drawer"], [class*="comment"], [class*="review"]')) {
+        if (e.scrollHeight > e.clientHeight + 40 && /auto|scroll/.test(getComputedStyle(e).overflowY)) {
+          e.scrollTo(0, e.scrollHeight);
+        }
+      }
+      if (!(await waitFor(() => cached().length > n, 4500))) break;
+    }
+    return cached();
+  }
+
+  // Smooth paced sequential capture: 1 segment at a time with lightweight CSS (no animations/avatars),
+  // yielding an animation frame + short cooldown so the browser never stalls, aborts XHRs, or crashes.
+  async function captureSegmentsFast(segs, jobId) {
+    const out = {};
+    if (!segs || segs.length === 0) return out;
+    setBatchLiteMode(true);
+    let consecutiveFail = 0;
+    let missBubbles = 0, missXhr = 0;
+    try {
+      for (let i = 0; i < segs.length; i++) {
+        if (hasCaptcha()) break;
+        const seg = segs[i];
+        setBadge(`拉取评论 ${i + 1}/${segs.length}`);
+
+        // Reuse if already captured on this chapter URL
+        const existing = captured.reviewlists.get(seg);
+        if (existing && existing[0]) {
+          out[String(seg)] = [existing[0]];
+          continue;
+        }
+
+        const el = findCommentBubble(seg);
+        if (!el) { missBubbles++; continue; }
+
+        const p = waitSeg(seg, 6500);
+        triggerClick(el);
+        let res = await p;
+
+        // If aborted/timed out once (e.g. Qidian overlay/UI state), dismiss & retry gently once
+        if ((!res || !res.ok) && (!res || !String(res.reason || '').startsWith('api_'))) {
+          dismissOverlays();
+          await sleep(300);
+          const p2 = waitSeg(seg, 6500);
+          triggerClick(el);
+          res = await p2;
+        }
+
+        if (res && res.ok && res.json) {
+          out[String(seg)] = [res.json];
+          consecutiveFail = 0;
+        } else {
+          missXhr++;
+          consecutiveFail++;
+          // Periodic backoff if site throttles or UI got busy; abort early if hard API error/rate limit
+          if (consecutiveFail >= 3) await sleep(1500);
+          if (consecutiveFail >= 6) break;
+        }
+
+        // Send a lightweight heartbeat every 10 segments so the Mac bridge knows this tab is alive
+        if (jobId && (i + 1) % 10 === 0) {
+          api('POST', '/agent/status', {
+            job_id: jobId, state: 'working', worker_id: WORKER_ID,
+            detail: `cmt ${i + 1}/${segs.length}`,
+          }, 5000).catch(() => {});
+        }
+
+        // Yield to browser paint/GC every segment and periodically clear drawer DOM
+        await nextFrame();
+        await sleep(180);
+        if ((i + 1) % 15 === 0) {
+          dismissOverlays();
+          await sleep(120);
+        }
+      }
+      dismissOverlays();
+    } finally {
+      setBatchLiteMode(false);
+    }
+    if (missBubbles > 0 || missXhr > 0) {
+      alog('warn', 'batch_cmt_miss', `got=${Object.keys(out).length}/${segs.length} missBubbles=${missBubbles} missXhr=${missXhr}`, true);
+    }
+    return out;
+  }
+
+  // ---- step handlers
+  const handlers = {
+    async shelf() {
+      if (!(await waitFor(() => document.querySelector('#shelfTable')))) throw new Error('等待书架超时');
+      await waitFor(() => captured.booklist, 2000);
+      return { html: html(), booklist: captured.booklist };
+    },
+    async toc() {
+      if (!(await waitFor(() => document.querySelector('.catalog-volume')))) throw new Error('等待目录超时');
+      return { html: html() };
+    },
+    async subscribe() {
+      if (!(await waitFor(() => document.querySelector('.chapter-checkbox')))) throw new Error('等待订阅页超时');
+      return { html: html() };
+    },
+    async chapter(step, jobId) {
+      if (!(await waitFor(() => document.querySelector('main p')))) throw new Error('等待正文超时');
+      await waitFor(() => captured.reviewsummary, 4500);
+      if (!captured.reviewsummary) {
+        alog('warn', 'summary_miss', `hooks=${hookStats.xhrOpen}/${hookStats.xhrSend}/${hookStats.fetch}/${hookStats.respProto}/m=${hookStats.matched}`, true);
+      }
+      const out = { html: html(), reviewsummary: captured.reviewsummary };
+      if (step.comment_filter && step.comment_filter.mode !== 'none' && captured.reviewsummary) {
+        const segs = pickFilteredSegments(captured.reviewsummary, step.comment_filter);
+        out.comments_expected = segs.length;
+        out.comments = await captureSegmentsFast(segs, jobId);
+      }
+      return out;
+    },
+    async comments(step) {
+      if (!(await waitFor(() => document.querySelector('main p')))) throw new Error('等待正文超时');
+      await waitFor(() => captured.reviewsummary || findCommentBubble(step.segment), 4500);
+      const lists = await clickAndCaptureComments(step.segment, step.page || 1);
+      return { reviewlists: lists };
+    },
+  };
+
+  // ---- main worker loop
+  let busy = false;
+  let reportedCaptcha = null;
+
+  async function tick() {
+    if (busy) return false;
+    resetCapturedIfNavigated();
+    let job;
+    try {
+      job = await api('GET', `/agent/job?wait=25&worker_id=${encodeURIComponent(WORKER_ID)}`, null, 35000);
+    } catch (e) {
+      setBadge('未连上桥接服务', true);
+      await sleep(2000);
+      return false;
+    }
+    if (job.idle) { setBadge('在线 · 空闲'); return true; }
+    busy = true;
+    try {
+      const step = job.step;
+      if (!onTarget(step.url)) {
+        setBadge('跳转 ' + step.kind + '…');
+        const nav = await api('POST', '/agent/navigate', { job_id: job.job_id, worker_id: WORKER_ID });
+        if (nav.ok) location.href = step.url;
+        else await sleep(Math.min((nav.wait || 1) * 1000, 3000));
+        return false;
+      }
+      if (hasCaptcha()) {
+        setBadge('出现验证码，请手动完成', true);
+        if (reportedCaptcha !== job.job_id) {
+          reportedCaptcha = job.job_id;
+          await api('POST', '/agent/status', { job_id: job.job_id, state: 'captcha', worker_id: WORKER_ID });
+        }
+        await sleep(POLL_MS);
+        return false;
+      }
+      setBadge('抓取 ' + step.kind + '…');
+      const fn = handlers[step.kind];
+      const t0 = Date.now();
+      let payload, error;
+      try { payload = await fn(step, job.job_id); } catch (e) { error = String(e && e.message || e); }
+      if (error) alog('error', 'step_err', `kind=${step.kind} ms=${Date.now() - t0} err=${error}`, true);
+      else alog('info', 'step_ok', `kind=${step.kind} ms=${Date.now() - t0}`);
+      if (!error && hasCaptcha()) {
+        setBadge('出现验证码，请手动完成', true);
+        if (reportedCaptcha !== job.job_id) {
+          reportedCaptcha = job.job_id;
+          await api('POST', '/agent/status', { job_id: job.job_id, state: 'captcha', worker_id: WORKER_ID });
+        }
+        await sleep(POLL_MS);
+        return false;
+      }
+      await api('POST', '/agent/result', error
+        ? { job_id: job.job_id, ok: false, error, worker_id: WORKER_ID }
+        : { job_id: job.job_id, ok: true, payload, worker_id: WORKER_ID }, 25000);
+      setBadge(error ? ('失败: ' + error) : ('完成 ' + step.kind), !!error);
+      return true;
+    } finally { busy = false; }
+  }
+
+  alog('info', 'boot', 'v0.3.5 started', true);
+  (async function loop() {
+    while (true) {
+      try { await tick(); } catch (e) { await sleep(2000); }
+    }
+  })();
+})();
