@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.3.6
+// @version      0.3.7
 // @description  多标签页并行工作模式：在你自己登录的起点网页中按桥接服务分发抓取书架/目录/正文/筛选后的热评与段评，轻量抑制抽屉渲染以防卡顿死机，诊断日志直写本地桥接日志，遇验证码仅上报。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
@@ -70,6 +70,8 @@
   let logBuf = [];
   let pendingShip = [];
   let shipTimer = null;
+  let bridgeConnected = false;
+  let busy = false;
   try { logBuf = JSON.parse(sessionStorage.getItem('qdk_logs') || '[]') || []; } catch (e) { logBuf = []; }
 
   function nowTs() {
@@ -86,6 +88,15 @@
         method: 'POST', url: cfg.base + '/agent/logs', timeout: 5000,
         headers: { 'Content-Type': 'application/json', 'X-Token': cfg.token },
         data: JSON.stringify({ worker_id: WORKER_ID, items: batch }),
+        onload: (r) => {
+          if (r && r.status >= 200 && r.status < 300 && !bridgeConnected && !busy) {
+            bridgeConnected = true;
+            setBadge('在线 · 空闲');
+          }
+        },
+        onerror: () => {
+          if (!bridgeConnected && !busy) setBadge('未连上桥接服务', true);
+        },
       });
     } catch (e) { /* noop */ }
   }
@@ -421,8 +432,10 @@
 
   let badgeWrap = null;
   let badgeTxt = null;
-  function setBadge(text, warn) {
-    if (!document.body) return;
+  let lastBadge = { text: '连接中…', warn: false };
+
+  function ensureBadgeMounted() {
+    if (!document.body) return false;
     if (!badgeWrap) {
       badgeWrap = document.createElement('div');
       badgeWrap.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:2147483647;display:flex;align-items:center;gap:8px;padding:5px 10px;border-radius:6px;font:12px/1.4 sans-serif;color:#fff;background:rgba(20,20,20,0.82);';
@@ -442,8 +455,24 @@
       badgeWrap.appendChild(logBtn);
       document.body.appendChild(badgeWrap);
     }
-    badgeTxt.textContent = `Kindle[${WORKER_ID}]: ${text}`;
-    badgeWrap.style.background = warn ? 'rgba(200,40,40,0.92)' : 'rgba(20,20,20,0.82)';
+    badgeTxt.textContent = `Kindle[${WORKER_ID}]: ${lastBadge.text}`;
+    badgeWrap.style.background = lastBadge.warn ? 'rgba(200,40,40,0.92)' : 'rgba(20,20,20,0.82)';
+    return true;
+  }
+
+  function setBadge(text, warn = false) {
+    lastBadge = { text, warn: !!warn };
+    ensureBadgeMounted();
+  }
+
+  // Mount badge immediately as soon as document.body appears (no waiting for 25s long-poll).
+  if (!ensureBadgeMounted()) {
+    const mountCheck = () => { if (ensureBadgeMounted()) return true; return false; };
+    document.addEventListener('DOMContentLoaded', mountCheck, { once: true });
+    const mountTimer = setInterval(() => {
+      if (mountCheck()) clearInterval(mountTimer);
+    }, 100);
+    setTimeout(() => clearInterval(mountTimer), 10000);
   }
 
   async function waitFor(pred, timeout = READY_TIMEOUT_MS) {
@@ -739,7 +768,6 @@
   };
 
   // ---- main worker loop
-  let busy = false;
   let reportedCaptcha = null;
 
   async function tick() {
@@ -748,7 +776,9 @@
     let job;
     try {
       job = await api('GET', `/agent/job?wait=25&worker_id=${encodeURIComponent(WORKER_ID)}`, null, 35000);
+      bridgeConnected = true;
     } catch (e) {
+      bridgeConnected = false;
       setBadge('未连上桥接服务', true);
       await sleep(2000);
       return false;
@@ -803,7 +833,7 @@
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', `v0.3.6 rs=${document.readyState} vis=${document.visibilityState || 'na'} hooks=open:${!!origOpen}/send:${!!origSend}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
+  alog('info', 'boot', `v0.3.7 rs=${document.readyState} vis=${document.visibilityState || 'na'} hooks=open:${!!origOpen}/send:${!!origSend}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }
