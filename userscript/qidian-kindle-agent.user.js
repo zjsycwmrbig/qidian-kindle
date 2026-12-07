@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.4.1
-// @description  多标签页并行工作模式：事件驱动极速抓评、翻章静默预热、空闲按评论数从高到低温和预缓存（可调开关与速率，严格让路真实请求），诊断日志直写本地桥接日志，遇验证码仅上报。
+// @version      0.4.2
+// @description  多标签页并行工作模式：事件驱动极速抓评、翻章静默预热、空闲自动预缓存（支持高评优先/从前到后两种顺序，可调开关与速率，严格让路真实请求），诊断日志直写本地桥接日志，遇验证码仅上报。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
 // @supportURL   https://github.com/zjsycwmrbig/qidian-kindle/issues
@@ -47,6 +47,9 @@
       const v = Number(GM_getValue('idle_interval_ms', 2800));
       return Number.isFinite(v) ? Math.min(30000, Math.max(800, Math.round(v))) : 2800;
     },
+    get idleOrder() {
+      return GM_getValue('idle_order', 'count_desc') === 'seg_asc' ? 'seg_asc' : 'count_desc';
+    },
   };
   GM_registerMenuCommand('设置桥接地址', () => {
     const v = prompt('桥接服务地址(Mac 局域网 IP:端口)', cfg.base);
@@ -79,6 +82,12 @@
     alog('info', 'idle_rate', `interval=${ms}ms enabled=${cfg.idlePrefetch}`, true);
     if (cfg.idlePrefetch && !busy && bridgeConnected) scheduleIdlePrefetch(ms);
     alert(`空闲预抓间隔已更新为 ${(ms / 1000).toFixed(1)} 秒`);
+  });
+  GM_registerMenuCommand('切换空闲预抓顺序 (高评优先/从前到后)', () => {
+    const next = cfg.idleOrder === 'seg_asc' ? 'count_desc' : 'seg_asc';
+    GM_setValue('idle_order', next);
+    alog('info', 'idle_order', `order=${next}`, true);
+    alert(`空闲预抓顺序已切换为：${next === 'seg_asc' ? '从前到后（按段落顺序）' : '高评优先（评论数从高到低）'}`);
   });
   GM_registerMenuCommand('打开插件设置面板', () => showSettingsModal());
   function openWorkerTab() {
@@ -251,7 +260,7 @@
     const swRow = document.createElement('label');
     swRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;cursor:pointer;padding:4px 0;';
     const swTxt = document.createElement('span');
-    swTxt.textContent = '空闲自动预抓评论（高→低）';
+    swTxt.textContent = '空闲自动预抓评论';
     const swChk = document.createElement('input');
     swChk.type = 'checkbox';
     swChk.checked = cfg.idlePrefetch;
@@ -259,6 +268,28 @@
     swRow.appendChild(swTxt);
     swRow.appendChild(swChk);
     ov.appendChild(swRow);
+
+    // Idle prefetch order (high-to-low vs front-to-back)
+    const ordRow = document.createElement('div');
+    ordRow.style.cssText = rowStyle;
+    const ordLbl = document.createElement('span');
+    ordLbl.textContent = '空闲预抓顺序';
+    ordLbl.style.color = '#ccc';
+    const ordSel = document.createElement('select');
+    ordSel.style.cssText = inpStyle;
+    for (const [val, label] of [
+      ['count_desc', '高评优先（评论数从高到低）'],
+      ['seg_asc', '从前到后（按章节段落顺序）'],
+    ]) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = label;
+      if (cfg.idleOrder === val) opt.selected = true;
+      ordSel.appendChild(opt);
+    }
+    ordRow.appendChild(ordLbl);
+    ordRow.appendChild(ordSel);
+    ov.appendChild(ordRow);
 
     // Idle prefetch interval (seconds) + quick presets
     const rateRow = document.createElement('div');
@@ -336,9 +367,10 @@
       if (nextBase) GM_setValue('bridge', nextBase);
       GM_setValue('token', tokInp.value || '');
       GM_setValue('idle_prefetch', !!swChk.checked);
+      GM_setValue('idle_order', ordSel.value === 'seg_asc' ? 'seg_asc' : 'count_desc');
       const ms = Math.round(sec * 1000);
       GM_setValue('idle_interval_ms', ms);
-      alog('info', 'cfg_save', `idlePrefetch=${!!swChk.checked} idleMs=${ms}`, true);
+      alog('info', 'cfg_save', `idlePrefetch=${!!swChk.checked} order=${cfg.idleOrder} idleMs=${ms}`, true);
       if (!swChk.checked && idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
       if (swChk.checked && !busy && bridgeConnected) scheduleIdlePrefetch(ms);
       if (!busy && bridgeConnected) {
@@ -1046,7 +1078,11 @@
       cands.push({ seg, cnt });
     }
     if (cands.length === 0) return { next: null, remaining: 0, totalEligible: list.filter((x) => Number(x.segmentId) >= 0 && Number(x.reviewNum || 0) > 0).length };
-    cands.sort((a, b) => b.cnt - a.cnt);
+    if (cfg.idleOrder === 'seg_asc') {
+      cands.sort((a, b) => a.seg - b.seg);
+    } else {
+      cands.sort((a, b) => (b.cnt - a.cnt) || (a.seg - b.seg));
+    }
     const totalEligible = list.filter((x) => Number(x.segmentId) >= 0 && Number(x.reviewNum || 0) > 0).length;
     return { next: cands[0], remaining: cands.length, totalEligible };
   }
@@ -1261,7 +1297,7 @@
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', `v0.4.1 rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} idleMs=${cfg.idleIntervalMs} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
+  alog('info', 'boot', `v0.4.2 rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }
