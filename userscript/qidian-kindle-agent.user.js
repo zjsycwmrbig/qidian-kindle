@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.4.0
-// @description  多标签页并行工作模式：事件驱动极速抓评、翻章静默预热、空闲按评论数从高到低温和预缓存（绝不抢占真实请求），诊断日志直写本地桥接日志，遇验证码仅上报。
+// @version      0.4.1
+// @description  多标签页并行工作模式：事件驱动极速抓评、翻章静默预热、空闲按评论数从高到低温和预缓存（可调开关与速率，严格让路真实请求），诊断日志直写本地桥接日志，遇验证码仅上报。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
 // @supportURL   https://github.com/zjsycwmrbig/qidian-kindle/issues
@@ -43,6 +43,10 @@
     get base() { return GM_getValue('bridge', 'http://127.0.0.1:8765'); },
     get token() { return GM_getValue('token', ''); },
     get idlePrefetch() { return GM_getValue('idle_prefetch', true) !== false; },
+    get idleIntervalMs() {
+      const v = Number(GM_getValue('idle_interval_ms', 2800));
+      return Number.isFinite(v) ? Math.min(30000, Math.max(800, Math.round(v))) : 2800;
+    },
   };
   GM_registerMenuCommand('设置桥接地址', () => {
     const v = prompt('桥接服务地址(Mac 局域网 IP:端口)', cfg.base);
@@ -55,9 +59,28 @@
   GM_registerMenuCommand('切换空闲自动预抓评论 (开/关)', () => {
     const next = !cfg.idlePrefetch;
     GM_setValue('idle_prefetch', next);
-    alog('info', 'idle_toggle', `enabled=${next}`, true);
-    alert(`空闲自动预抓评论已${next ? '开启' : '关闭'}（从高评到低评温和缓存，不影响真实请求优先级）`);
+    alog('info', 'idle_toggle', `enabled=${next} interval=${cfg.idleIntervalMs}ms`, true);
+    if (!next && idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    if (next && !busy && bridgeConnected) scheduleIdlePrefetch(cfg.idleIntervalMs);
+    if (!busy && bridgeConnected) setBadge(next ? `在线 · 空闲 (${(cfg.idleIntervalMs / 1000).toFixed(1)}s)` : '在线 · 空闲 (预抓关)');
+    alert(`空闲自动预抓评论已${next ? '开启' : '关闭'}（当前间隔 ${(cfg.idleIntervalMs / 1000).toFixed(1)} 秒）`);
   });
+  GM_registerMenuCommand('设置空闲预抓间隔 (秒)', () => {
+    const curSec = (cfg.idleIntervalMs / 1000).toFixed(1);
+    const v = prompt('空闲自动预抓评论的间隔时间（秒，建议 1.5 ~ 10，范围 0.8 ~ 30）', curSec);
+    if (v === null) return;
+    const sec = parseFloat(v);
+    if (!Number.isFinite(sec) || sec < 0.8 || sec > 30) {
+      alert('请输入 0.8 ~ 30 之间的数字（秒）');
+      return;
+    }
+    const ms = Math.round(sec * 1000);
+    GM_setValue('idle_interval_ms', ms);
+    alog('info', 'idle_rate', `interval=${ms}ms enabled=${cfg.idlePrefetch}`, true);
+    if (cfg.idlePrefetch && !busy && bridgeConnected) scheduleIdlePrefetch(ms);
+    alert(`空闲预抓间隔已更新为 ${(ms / 1000).toFixed(1)} 秒`);
+  });
+  GM_registerMenuCommand('打开插件设置面板', () => showSettingsModal());
   function openWorkerTab() {
     if (typeof GM_openInTab === 'function') {
       GM_openInTab('https://www.qidian.com/', { active: false, insert: true });
@@ -77,6 +100,19 @@
   let idleFailStreak = 0;
   let idleInFlight = false;
   let idleTimer = null;
+  let idleDoneWaiters = [];
+
+  function waitIdleDone(maxMs = 2000) {
+    if (!idleInFlight) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const done = (v) => { clearTimeout(t); resolve(v); };
+      const t = setTimeout(() => {
+        idleDoneWaiters = idleDoneWaiters.filter((f) => f !== done);
+        resolve(false);
+      }, maxMs);
+      idleDoneWaiters.push(done);
+    });
+  }
 
   // ---- detailed ring-buffer + batched bridge log shipper (persisted to server/logs/bridge.log, <= 1MB)
   const LOG_MAX = 250;
@@ -189,6 +225,133 @@
     document.body.appendChild(ov);
   }
   GM_registerMenuCommand('查看/复制插件日志', showLogViewer);
+
+  function showSettingsModal() {
+    if (!document.body) return;
+    let ov = document.getElementById('qdk-cfg-modal');
+    if (ov) { ov.remove(); return; }
+    ov = document.createElement('div');
+    ov.id = 'qdk-cfg-modal';
+    ov.style.cssText = 'position:fixed;right:12px;bottom:48px;width:340px;max-width:92vw;z-index:2147483647;background:#181818;color:#eee;border:1px solid #444;border-radius:8px;padding:12px;font:12px/1.5 sans-serif;display:flex;flex-direction:column;gap:10px;box-shadow:0 4px 18px rgba(0,0,0,0.48);';
+
+    const hdr = document.createElement('div');
+    hdr.style.cssText = 'display:flex;justify-content:space-between;align-items:center;font-weight:600;font-size:13px;';
+    hdr.innerHTML = '<span>Qidian-Kindle 插件设置</span>';
+    const closeX = document.createElement('button');
+    closeX.textContent = '×';
+    closeX.style.cssText = 'border:none;background:transparent;color:#aaa;font-size:16px;cursor:pointer;padding:0 4px;';
+    closeX.onclick = () => ov.remove();
+    hdr.appendChild(closeX);
+    ov.appendChild(hdr);
+
+    const rowStyle = 'display:flex;flex-direction:column;gap:4px;';
+    const inpStyle = 'width:100%;box-sizing:border-box;padding:5px 8px;border:1px solid #555;border-radius:4px;background:#101010;color:#fff;font-size:12px;';
+
+    // Idle prefetch switch
+    const swRow = document.createElement('label');
+    swRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;cursor:pointer;padding:4px 0;';
+    const swTxt = document.createElement('span');
+    swTxt.textContent = '空闲自动预抓评论（高→低）';
+    const swChk = document.createElement('input');
+    swChk.type = 'checkbox';
+    swChk.checked = cfg.idlePrefetch;
+    swChk.style.cssText = 'width:16px;height:16px;cursor:pointer;';
+    swRow.appendChild(swTxt);
+    swRow.appendChild(swChk);
+    ov.appendChild(swRow);
+
+    // Idle prefetch interval (seconds) + quick presets
+    const rateRow = document.createElement('div');
+    rateRow.style.cssText = rowStyle;
+    const rateLbl = document.createElement('div');
+    rateLbl.style.cssText = 'display:flex;justify-content:space-between;color:#ccc;';
+    rateLbl.innerHTML = '<span>空闲预抓间隔（秒，0.8 ~ 30）</span><span style="color:#888;font-size:11px;">越小越快</span>';
+    const rateInp = document.createElement('input');
+    rateInp.type = 'number';
+    rateInp.step = '0.1';
+    rateInp.min = '0.8';
+    rateInp.max = '30';
+    rateInp.value = (cfg.idleIntervalMs / 1000).toFixed(1);
+    rateInp.style.cssText = inpStyle;
+    const presets = document.createElement('div');
+    presets.style.cssText = 'display:flex;gap:6px;margin-top:2px;';
+    for (const [label, val] of [['较快 1.5s', '1.5'], ['均衡 2.8s', '2.8'], ['温和 5.0s', '5.0'], ['极慢 10s', '10.0']]) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = label;
+      b.style.cssText = 'flex:1;padding:2px 4px;border:1px solid #555;border-radius:4px;background:#262626;color:#ddd;cursor:pointer;font-size:11px;';
+      b.onclick = () => { rateInp.value = val; };
+      presets.appendChild(b);
+    }
+    rateRow.appendChild(rateLbl);
+    rateRow.appendChild(rateInp);
+    rateRow.appendChild(presets);
+    ov.appendChild(rateRow);
+
+    // Bridge URL
+    const baseRow = document.createElement('div');
+    baseRow.style.cssText = rowStyle;
+    const baseLbl = document.createElement('span');
+    baseLbl.textContent = '桥接服务地址';
+    baseLbl.style.color = '#ccc';
+    const baseInp = document.createElement('input');
+    baseInp.type = 'text';
+    baseInp.value = cfg.base;
+    baseInp.style.cssText = inpStyle;
+    baseRow.appendChild(baseLbl);
+    baseRow.appendChild(baseInp);
+    ov.appendChild(baseRow);
+
+    // Token
+    const tokRow = document.createElement('div');
+    tokRow.style.cssText = rowStyle;
+    const tokLbl = document.createElement('span');
+    tokLbl.textContent = 'Token';
+    tokLbl.style.color = '#ccc';
+    const tokInp = document.createElement('input');
+    tokInp.type = 'text';
+    tokInp.value = cfg.token;
+    tokInp.style.cssText = inpStyle;
+    tokRow.appendChild(tokLbl);
+    tokRow.appendChild(tokInp);
+    ov.appendChild(tokRow);
+
+    // Action bar
+    const act = document.createElement('div');
+    act.style.cssText = 'display:flex;justify-content:flex-end;gap:8px;margin-top:2px;';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.textContent = '取消';
+    cancelBtn.style.cssText = 'padding:4px 12px;border:1px solid #555;border-radius:4px;background:#2a2a2a;color:#ddd;cursor:pointer;font-size:12px;';
+    cancelBtn.onclick = () => ov.remove();
+    const saveBtn = document.createElement('button');
+    saveBtn.textContent = '保存';
+    saveBtn.style.cssText = 'padding:4px 14px;border:1px solid #2f855a;border-radius:4px;background:#2f855a;color:#fff;cursor:pointer;font-size:12px;font-weight:600;';
+    saveBtn.onclick = () => {
+      const sec = parseFloat(rateInp.value);
+      if (!Number.isFinite(sec) || sec < 0.8 || sec > 30) {
+        alert('空闲预抓间隔请输入 0.8 ~ 30 之间的秒数');
+        return;
+      }
+      const nextBase = (baseInp.value || '').trim().replace(/\/+$/, '');
+      if (nextBase) GM_setValue('bridge', nextBase);
+      GM_setValue('token', tokInp.value || '');
+      GM_setValue('idle_prefetch', !!swChk.checked);
+      const ms = Math.round(sec * 1000);
+      GM_setValue('idle_interval_ms', ms);
+      alog('info', 'cfg_save', `idlePrefetch=${!!swChk.checked} idleMs=${ms}`, true);
+      if (!swChk.checked && idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      if (swChk.checked && !busy && bridgeConnected) scheduleIdlePrefetch(ms);
+      if (!busy && bridgeConnected) {
+        setBadge(swChk.checked ? `在线 · 空闲 (${(ms / 1000).toFixed(1)}s)` : '在线 · 空闲 (预抓关)');
+      }
+      ov.remove();
+    };
+    act.appendChild(cancelBtn);
+    act.appendChild(saveBtn);
+    ov.appendChild(act);
+
+    document.body.appendChild(ov);
+  }
 
   function resetCapturedIfNavigated() {
     const cur = norm(location.href);
@@ -348,20 +511,67 @@
     });
   }
 
-  // Layer 1: XHR open + send (even if probev3.js replaces open, send + native responseURL still captures!)
-  const origOpen = W.XMLHttpRequest.prototype.open;
-  W.XMLHttpRequest.prototype.open = function (method, url) {
-    hookStats.xhrOpen++;
-    this._qdkUrl = String(url || '');
-    attachXhrListeners(this, this._qdkUrl, 'xhr_open');
-    return origOpen.apply(this, arguments);
-  };
-  const origSend = W.XMLHttpRequest.prototype.send;
-  W.XMLHttpRequest.prototype.send = function () {
-    hookStats.xhrSend++;
-    attachXhrListeners(this, this._qdkUrl || '', 'xhr_send');
-    return origSend.apply(this, arguments);
-  };
+  // Layer 1: XHR open + send with defensive install & automatic re-attach if early prototype is missing/replaced
+  const hookState = { open: false, send: false, reattached: 0 };
+  function installXhrHooks(reason = 'boot') {
+    let installedNow = false;
+    const targets = [];
+    try {
+      if (W && W.XMLHttpRequest && W.XMLHttpRequest.prototype) targets.push(W.XMLHttpRequest.prototype);
+    } catch (e) { /* noop */ }
+    try {
+      if (window && window.XMLHttpRequest && window.XMLHttpRequest.prototype &&
+          !targets.includes(window.XMLHttpRequest.prototype)) {
+        targets.push(window.XMLHttpRequest.prototype);
+      }
+    } catch (e) { /* noop */ }
+
+    for (const proto of targets) {
+      try {
+        const curOpen = proto.open;
+        if (typeof curOpen === 'function' && !curOpen._qdkHooked) {
+          const wrappedOpen = function (method, url) {
+            hookStats.xhrOpen++;
+            this._qdkUrl = String(url || '');
+            attachXhrListeners(this, this._qdkUrl, 'xhr_open');
+            return curOpen.apply(this, arguments);
+          };
+          wrappedOpen._qdkHooked = true;
+          proto.open = wrappedOpen;
+          hookState.open = true;
+          installedNow = true;
+        } else if (curOpen && curOpen._qdkHooked) {
+          hookState.open = true;
+        }
+      } catch (e) { /* noop */ }
+      try {
+        const curSend = proto.send;
+        if (typeof curSend === 'function' && !curSend._qdkHooked) {
+          const wrappedSend = function () {
+            hookStats.xhrSend++;
+            attachXhrListeners(this, this._qdkUrl || '', 'xhr_send');
+            return curSend.apply(this, arguments);
+          };
+          wrappedSend._qdkHooked = true;
+          proto.send = wrappedSend;
+          hookState.send = true;
+          installedNow = true;
+        } else if (curSend && curSend._qdkHooked) {
+          hookState.send = true;
+        }
+      } catch (e) { /* noop */ }
+    }
+    if (installedNow && reason !== 'boot') {
+      hookState.reattached++;
+      alog('info', 'xhr_rehook', `reason=${reason} open=${hookState.open} send=${hookState.send} count=${hookState.reattached}`, true);
+    }
+    return hookState.open || hookState.send;
+  }
+  installXhrHooks('boot');
+  try {
+    document.addEventListener('DOMContentLoaded', () => installXhrHooks('dcl'), { once: true });
+    window.addEventListener('load', () => installXhrHooks('load'), { once: true });
+  } catch (e) { /* noop */ }
 
   // Layer 2: fetch wrapper
   const origFetch = W.fetch;
@@ -497,6 +707,11 @@
       addBtn.title = '打开一个并行工作标签页以加速批量缓存';
       addBtn.style.cssText = 'padding:1px 6px;border:1px solid rgba(255,255,255,0.5);border-radius:4px;background:transparent;color:#fff;font-size:11px;cursor:pointer;';
       addBtn.onclick = openWorkerTab;
+      const cfgBtn = document.createElement('button');
+      cfgBtn.textContent = '设置';
+      cfgBtn.title = '配置空闲自动预抓开关与速率、桥接地址与 Token';
+      cfgBtn.style.cssText = 'padding:1px 6px;border:1px solid rgba(255,255,255,0.4);border-radius:4px;background:transparent;color:#fff;font-size:11px;cursor:pointer;';
+      cfgBtn.onclick = showSettingsModal;
       const logBtn = document.createElement('button');
       logBtn.textContent = '日志';
       logBtn.title = '查看或复制插件诊断日志（无需开控制台）';
@@ -504,6 +719,7 @@
       logBtn.onclick = showLogViewer;
       badgeWrap.appendChild(badgeTxt);
       badgeWrap.appendChild(addBtn);
+      badgeWrap.appendChild(cfgBtn);
       badgeWrap.appendChild(logBtn);
       document.body.appendChild(badgeWrap);
     }
@@ -676,22 +892,27 @@
       const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0 };
       alog('info', 'bubble_find', `seg=${seg} wait=${Date.now() - tFind}ms tag=${el.tagName}.${el.className} txt="${(el.textContent || '').trim().slice(0, 16)}" rect=${Math.round(r.x)},${Math.round(r.y)},${Math.round(r.width)}x${Math.round(r.height)} ${drawerDiag()}`);
       let res = null;
+      let curEl = el;
       for (let attempt = 0; attempt < 2; attempt++) {
         if (attempt > 0) {
           dismissOverlays();
-          await sleep(250);
-          try { el.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch (e) { /* noop */ }
+          await sleep(280);
+          curEl = findCommentBubble(seg) || curEl;
+          try { curEl.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch (e) { /* noop */ }
         }
         const t0 = Date.now();
         clickTimes.set(seg, t0);
         const p = waitSeg(seg, 6500);
-        triggerClick(el);
+        if (attempt === 0) triggerClick(curEl);
+        else {
+          try { curEl.click(); } catch (e) { triggerClick(curEl); }
+        }
         res = await p;
         if (res && res.ok) {
           alog('info', 'cmt_ok', `seg=${seg} ms=${Date.now() - t0} attempt=${attempt + 1} layer=${res.layer || 'cache'} ${drawerDiag()}`);
           break;
         }
-        alog('warn', 'cmt_retry', `seg=${seg} attempt=${attempt + 1} ms=${Date.now() - t0} reason=${res ? res.reason : 'none'} tag=${el.tagName}.${el.className} hooks=${hookStats.xhrOpen}/${hookStats.xhrSend}/${hookStats.fetch}/${hookStats.respProto}/m=${hookStats.matched} hidden=${document.hidden} ${drawerDiag()}`, true);
+        alog('warn', 'cmt_retry', `seg=${seg} attempt=${attempt + 1} ms=${Date.now() - t0} reason=${res ? res.reason : 'none'} tag=${curEl.tagName}.${curEl.className} hooks=${hookStats.xhrOpen}/${hookStats.xhrSend}/${hookStats.fetch}/${hookStats.respProto}/m=${hookStats.matched} hidden=${document.hidden} ${drawerDiag()}`, true);
         if (res && res.reason && res.reason.startsWith('api_')) {
           throw new Error(`评论接口返回 ${res.reason} segment=${seg}`);
         }
@@ -830,11 +1051,12 @@
     return { next: cands[0], remaining: cands.length, totalEligible };
   }
 
-  function scheduleIdlePrefetch(delayMs = 2800) {
+  function scheduleIdlePrefetch(delayMs = cfg.idleIntervalMs) {
     if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
     if (!cfg.idlePrefetch) return;
-    const wait = Math.max(800, delayMs + Math.floor(Math.random() * 900));
-    idleTimer = setTimeout(runIdlePrefetchStep, wait);
+    const base = Math.max(800, Number(delayMs) || cfg.idleIntervalMs);
+    const jitter = Math.floor(Math.random() * Math.min(800, Math.round(base * 0.25)));
+    idleTimer = setTimeout(runIdlePrefetchStep, base + jitter);
   }
 
   async function runIdlePrefetchStep() {
@@ -890,8 +1112,12 @@
       }
     } finally {
       idleInFlight = false;
-      if (!busy && bridgeConnected && idleFailStreak < 3 && idleDoneForUrl !== captured.url) {
-        scheduleIdlePrefetch(2600);
+      if (idleDoneWaiters.length) {
+        const ws = idleDoneWaiters.splice(0);
+        for (const fn of ws) { try { fn(true); } catch (e) { /* noop */ } }
+      }
+      if (!busy && bridgeConnected && cfg.idlePrefetch && idleFailStreak < 3 && idleDoneForUrl !== captured.url) {
+        scheduleIdlePrefetch(cfg.idleIntervalMs);
       }
     }
   }
@@ -967,15 +1193,22 @@
         await sleep(Math.min((job.nav_wait || 1) * 1000, 3000));
         return false;
       }
-      if (!idleInFlight) setBadge('在线 · 空闲');
-      scheduleIdlePrefetch(2000);
+      if (!idleInFlight) setBadge(cfg.idlePrefetch ? '在线 · 空闲' : '在线 · 空闲 (预抓关)');
+      scheduleIdlePrefetch(cfg.idleIntervalMs);
       return true;
     }
     if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
     busy = true;
     try {
+      installXhrHooks('job');
       const step = job.step;
-      alog('info', 'job_recv', `jid=${job.job_id} kind=${step.kind} seg=${step.segment !== undefined ? step.segment : '-'} onTarget=${onTarget(step.url)} navOk=${job.nav_ok} rs=${document.readyState} hidden=${document.hidden}`);
+      alog('info', 'job_recv', `jid=${job.job_id} kind=${step.kind} seg=${step.segment !== undefined ? step.segment : '-'} onTarget=${onTarget(step.url)} navOk=${job.nav_ok} rs=${document.readyState} hidden=${document.hidden} idleInFlight=${idleInFlight}`);
+      if (idleInFlight) {
+        const tYield = Date.now();
+        await waitIdleDone(2000);
+        await sleep(150);
+        alog('info', 'idle_yield', `jid=${job.job_id} waited=${Date.now() - tYield}ms`);
+      }
       if (!onTarget(step.url)) {
         setBadge('跳转 ' + step.kind + '…');
         let navOk = job.nav_ok;
@@ -1023,12 +1256,12 @@
         ? { job_id: job.job_id, ok: false, error, worker_id: WORKER_ID }
         : { job_id: job.job_id, ok: true, payload, worker_id: WORKER_ID }, 25000);
       setBadge(error ? ('失败: ' + error) : ('完成 ' + step.kind), !!error);
-      scheduleIdlePrefetch(3000);
+      scheduleIdlePrefetch(cfg.idleIntervalMs);
       return true;
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', `v0.4.0 rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} hooks=open:${!!origOpen}/send:${!!origSend}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
+  alog('info', 'boot', `v0.4.1 rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} idleMs=${cfg.idleIntervalMs} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }

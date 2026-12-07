@@ -72,8 +72,24 @@ function Async.run(work_fn, on_done)
         return { cancel = function() end }
     end
 
-    local chunks = {}
+    local fd = read_fd
     local done = false
+
+    -- Guarantee readAllFromFD (which closes fd via C.close) is called AT MOST ONCE.
+    local function readAndClose()
+        if not fd then return "" end
+        local cur = fd
+        fd = nil
+        local ok, data = pcall(ffiutil.readAllFromFD, cur)
+        return (ok and type(data) == "string") and data or ""
+    end
+
+    -- Non-blocking zombie reaper in case child closed write_fd slightly before exiting.
+    local function reapLater(tries)
+        tries = tries or 0
+        if ffiutil.isSubProcessDone(pid) or tries >= 15 then return end
+        UIManager:scheduleIn(0.2, function() reapLater(tries + 1) end)
+    end
 
     local function finish(raw)
         if done then return end
@@ -102,15 +118,16 @@ function Async.run(work_fn, on_done)
 
     local function poll()
         if done or cancelled then return end
-        local sz = ffiutil.getNonBlockingReadSize(read_fd)
-        if sz and sz > 0 then
-            local part = ffiutil.readAllFromFD(read_fd)
-            if part and part ~= "" then chunks[#chunks + 1] = part end
+        local proc_done = ffiutil.isSubProcessDone(pid)
+        local has_data = false
+        if fd then
+            local sz = ffiutil.getNonBlockingReadSize(fd)
+            has_data = (sz ~= nil and sz > 0)
         end
-        if ffiutil.isSubProcessDone(pid) then
-            local rest = ffiutil.readAllFromFD(read_fd)
-            if rest and rest ~= "" then chunks[#chunks + 1] = rest end
-            finish(table.concat(chunks))
+        if proc_done or has_data then
+            local raw = readAndClose()
+            if not proc_done then reapLater(0) end
+            finish(raw)
             return
         end
         UIManager:scheduleIn(0.2, poll)
@@ -123,7 +140,8 @@ function Async.run(work_fn, on_done)
             cancelled = true
             done = true
             pcall(ffiutil.terminateSubProcess, pid)
-            pcall(ffiutil.readAllFromFD, read_fd)
+            readAndClose()
+            reapLater(0)
         end,
     }
 end
