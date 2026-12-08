@@ -2,7 +2,7 @@
 -- 1) ReaderToc.onShowToc: opens full book TOC from Reader.
 -- 2) ReaderRolling.onGotoViewRel: flipping back at page 1 opens previous chapter.
 -- 3) ReaderLink.onTap / onGotoLink: short tap on `qidian-para:#N` passes through (page turn, no error).
--- 4) ReaderHighlight.onHold / onHoldRelease: long-press on the inline tag OR anywhere to its right
+-- 4) Reader touch zones: long-press on the inline tag OR anywhere to its right
 --    on the same line (all the way to the right screen edge) opens paragraph comments.
 local Device = require("device")
 local Event = require("ui/event")
@@ -13,7 +13,6 @@ local Screen = Device.screen
 local Patches = {}
 local MARK_NAV = "_qidian_patch_nav_v3"
 local MARK_LINK = "_qidian_patch_link_v2"
-local MARK_HOLD = "_qidian_patch_hold_v3"
 local MARK_TOC = "_qidian_patch_toc_v1"
 
 local saved_hold_interval = nil
@@ -211,36 +210,47 @@ function Patches.install()
         end
         ReaderLink[MARK_LINK] = true
     end
+end
 
-    -- Long-press (threshold controlled by Config:getCommentHoldMs()) on tag or to its right opens comments.
-    local ok_h, ReaderHighlight = pcall(require, "apps/reader/modules/readerhighlight")
-    if ok_h and ReaderHighlight and not ReaderHighlight[MARK_HOLD] then
-        local orig_hold = ReaderHighlight.onHold
-        function ReaderHighlight:onHold(arg, ges)
-            if self.ui and ges and ges.pos and Patches.isQidianDoc(self.ui) then
-                local seg, box = segInTagToRightZone(self.ui, ges.pos.x, ges.pos.y)
-                if seg then
-                    if type(self.clear) == "function" then pcall(self.clear, self) end
-                    self._qidian_swallow_release = true
-                    self.ui:handleEvent(Event:new("QidianParaReview", seg, box))
+-- Registered only on ReaderUI instances displaying a Qidian chapter.
+function Patches.registerCommentHold(ui)
+    if not Device:isTouchDevice() then return end
+    local fullscreen = { ratio_x = 0, ratio_y = 0, ratio_w = 1, ratio_h = 1 }
+    local handled_hold = false
+    ui:registerTouchZones({
+        {
+            id = "qidian_comment_hold",
+            ges = "hold",
+            screen_zone = fullscreen,
+            overrides = {
+                "hold_top_left_corner", "hold_top_right_corner",
+                "hold_bottom_left_corner", "hold_bottom_right_corner",
+                "readerhighlight_hold", "readerfooter_hold",
+            },
+            handler = function(ges)
+                handled_hold = false
+                if not ges.pos then return end
+                local seg, box = segInTagToRightZone(ui, ges.pos.x, ges.pos.y)
+                if not seg then return end
+                if ui.highlight then ui.highlight:clear() end
+                handled_hold = true
+                ui:handleEvent(Event:new("QidianParaReview", seg, box))
+                return true
+            end,
+        },
+        {
+            id = "qidian_comment_hold_release",
+            ges = "hold_release",
+            screen_zone = fullscreen,
+            overrides = { "readerhighlight_hold_release" },
+            handler = function()
+                if handled_hold then
+                    handled_hold = false
                     return true
                 end
-            end
-            return orig_hold(self, arg, ges)
-        end
-
-        local orig_rel = ReaderHighlight.onHoldRelease
-        if type(orig_rel) == "function" then
-            function ReaderHighlight:onHoldRelease(arg, ges)
-                if self._qidian_swallow_release then
-                    self._qidian_swallow_release = nil
-                    return true
-                end
-                return orig_rel(self, arg, ges)
-            end
-        end
-        ReaderHighlight[MARK_HOLD] = true
-    end
+            end,
+        },
+    })
 end
 
 return Patches
