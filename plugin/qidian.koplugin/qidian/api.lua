@@ -131,6 +131,11 @@ function Api.comments(book_id, cid, segment, page, refresh)
         tostring(book_id), tostring(cid), tonumber(segment) or -1, tonumber(page) or 1)
     return doRequest(Config:getServer(), Config:getToken(), "GET", withRefresh(p, refresh))
 end
+function Api.replies(book_id, cid, root_id, segment, page, refresh)
+    local p = string.format("/books/%s/chapters/%s/comments/%s/replies?segment=%d&page=%d",
+        tostring(book_id), tostring(cid), tostring(root_id), tonumber(segment) or -1, tonumber(page) or 1)
+    return doRequest(Config:getServer(), Config:getToken(), "GET", withRefresh(p, refresh))
+end
 
 -- Mac-side batch task APIs (fast LAN calls, never wait on browser).
 function Api.batchList()

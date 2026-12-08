@@ -79,6 +79,14 @@ class PrefetchCommentReq(BaseModel):
     payload: dict
 
 
+class PrefetchReplyReq(BaseModel):
+    worker_id: str | None = None
+    book_id: str
+    chapter_id: str
+    root_id: str
+    payload: dict
+
+
 class PrefetchClaimReq(BaseModel):
     worker_id: str | None = None
     book_id: str
@@ -144,6 +152,12 @@ def create_app(settings: Settings | None = None, relay: Relay | None = None) -> 
     @app.get("/books/{book_id}/chapters/{chapter_id}/comments")
     async def comments(book_id: str, chapter_id: str, segment: int = -1, page: int = 1, refresh: bool = False):
         return await rl.comments(book_id, chapter_id, segment, page, refresh=refresh)
+
+    @app.get("/books/{book_id}/chapters/{chapter_id}/comments/{root_id}/replies")
+    async def comment_replies(
+        book_id: str, chapter_id: str, root_id: str, segment: int = -1, page: int = 1, refresh: bool = False
+    ):
+        return await rl.replies(book_id, chapter_id, root_id, segment, page, refresh=refresh)
 
     @app.get("/books/{book_id}/cover")
     async def cover(book_id: str):
@@ -239,6 +253,15 @@ def create_app(settings: Settings | None = None, relay: Relay | None = None) -> 
     async def agent_prefetch_comment(r: PrefetchCommentReq):
         rl._touch_worker(r.worker_id)
         saved = rl.store_prefetched_comment(r.book_id, r.chapter_id, r.segment, r.payload)
+        rows = (r.payload.get("data") or {}).get("list") or []
+        rids = [str(c.get("rootReviewId") or c.get("reviewId")) for c in rows if int(c.get("rootReviewReplyCount") or 0) > 0 and (c.get("rootReviewId") or c.get("reviewId"))]
+        cached_rids = rl.cached_reply_ids(r.book_id, r.chapter_id, rids) if rids else []
+        return {"ok": True, "saved": saved, "cached_replies": cached_rids}
+
+    @app.post("/agent/prefetch_reply")
+    async def agent_prefetch_reply(r: PrefetchReplyReq):
+        rl._touch_worker(r.worker_id)
+        saved = rl.store_prefetched_reply(r.book_id, r.chapter_id, r.root_id, r.payload)
         return {"ok": True, "saved": saved}
 
     @app.post("/agent/navigate")

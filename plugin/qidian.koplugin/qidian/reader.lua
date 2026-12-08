@@ -516,13 +516,135 @@ local function showLoadingBadge(box)
     loading_rect = Geom:new{ x = x, y = y, w = sz.w, h = sz.h }
 end
 
+local reply_handle = nil
+local load_more_handle = nil
+
+local function openReplyViewer(cur, segment, parent_c, r)
+    local bid, cid = cur.book_id, cur.chapter_id
+    local rid = tostring(Api.nz(parent_c.root_id) or Api.nz(parent_c.id) or "")
+    local use_cache = Config:getCacheIncludeComments()
+    local r_more_handle = nil
+    local viewer = CommentView:new{
+        title = _("子评论"),
+        comments = r.comments or {},
+        total = tonumber(r.total) or tonumber(parent_c.reply_count) or #(r.comments or {}),
+        api_page = tonumber(r.page) or 1,
+        has_more = r.has_more == true,
+        is_replies = true,
+        parent_comment = parent_c,
+        on_refresh = function()
+            if reply_handle then reply_handle.cancel(); reply_handle = nil end
+            showToast("正在刷新子评论…", 10)
+            reply_handle = Async.run(function()
+                return Api.replies(bid, cid, rid, segment, 1, true)
+            end, function(ok, nr, err)
+                reply_handle = nil
+                hideToast()
+                if not ok or not nr then
+                    showToast("刷新子评论失败: " .. tostring(err or "网络错误"), 3)
+                    return
+                end
+                if use_cache then Cache.saveReplies(bid, cid, rid, nr) end
+                openReplyViewer(cur, segment, parent_c, nr)
+            end, { timeout_s = 35 })
+        end,
+        on_load_more = function(next_page, view)
+            if r_more_handle then r_more_handle.cancel(); r_more_handle = nil end
+            r_more_handle = Async.run(function()
+                return Api.replies(bid, cid, rid, segment, next_page, false)
+            end, function(ok, nr, err)
+                r_more_handle = nil
+                if not ok or not nr then
+                    view:setLoadError("加载子评论失败: " .. tostring(err or "网络错误"))
+                    return
+                end
+                view:appendPage(nr.comments or {}, nr.total, nr.has_more == true, nr.page or next_page)
+                if use_cache then
+                    Cache.saveReplies(bid, cid, rid, {
+                        root_id = rid,
+                        page = view.api_page,
+                        total = view.total,
+                        has_more = view.has_more,
+                        comments = view.comments,
+                    })
+                end
+            end, { timeout_s = 35 })
+        end,
+        on_dismiss = function()
+            if r_more_handle then r_more_handle.cancel(); r_more_handle = nil end
+        end,
+    }
+    viewer:show()
+end
+
+local function fetchAndOpenReplies(cur, segment, parent_c)
+    local bid, cid = cur.book_id, cur.chapter_id
+    local rid = tostring(Api.nz(parent_c.root_id) or Api.nz(parent_c.id) or "")
+    if rid == "" then return end
+    local use_cache = Config:getCacheIncludeComments()
+    if use_cache then
+        local cached = Cache.getReplies(bid, cid, rid)
+        if cached and cached.comments then
+            openReplyViewer(cur, segment, parent_c, cached)
+            return
+        end
+    end
+    if reply_handle then reply_handle.cancel(); reply_handle = nil end
+    showToast("正在加载子评论…", 15)
+    reply_handle = Async.run(function()
+        return Api.replies(bid, cid, rid, segment, 1, false)
+    end, function(ok, r, err)
+        reply_handle = nil
+        hideToast()
+        if not ok or not r then
+            showToast("获取子评论失败: " .. tostring(err or "网络错误"), 3)
+            return
+        end
+        if use_cache then Cache.saveReplies(bid, cid, rid, r) end
+        openReplyViewer(cur, segment, parent_c, r)
+    end, { timeout_s = 35 })
+end
+
 local function openCommentViewer(cur, segment, title, r, box)
+    local bid, cid = cur.book_id, cur.chapter_id
+    local use_cache = Config:getCacheIncludeComments()
     local viewer = CommentView:new{
         title = title,
         comments = r.comments or {},
         total = r.total or #(r.comments or {}),
+        api_page = tonumber(r.page) or 1,
+        has_more = r.has_more == true,
         on_refresh = function()
             showComments(cur, segment, title, true, box)
+        end,
+        on_open_replies = function(c)
+            fetchAndOpenReplies(cur, segment, c)
+        end,
+        on_load_more = function(next_page, view)
+            if load_more_handle then load_more_handle.cancel(); load_more_handle = nil end
+            load_more_handle = Async.run(function()
+                return Api.comments(bid, cid, segment, next_page, false)
+            end, function(ok, nr, err)
+                load_more_handle = nil
+                if not ok or not nr then
+                    view:setLoadError("加载下一页失败: " .. tostring(err or "网络错误"))
+                    return
+                end
+                view:appendPage(nr.comments or {}, nr.total, nr.has_more == true, nr.page or next_page)
+                if use_cache then
+                    Cache.saveComments(bid, cid, segment, view.api_page, {
+                        segment = segment,
+                        page = view.api_page,
+                        total = view.total,
+                        has_more = view.has_more,
+                        comments = view.comments,
+                    })
+                end
+            end, { timeout_s = 35 })
+        end,
+        on_dismiss = function()
+            if load_more_handle then load_more_handle.cancel(); load_more_handle = nil end
+            if reply_handle then reply_handle.cancel(); reply_handle = nil end
         end,
     }
     viewer:show()

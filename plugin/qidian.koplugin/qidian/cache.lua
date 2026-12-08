@@ -136,18 +136,44 @@ local function packComments(data)
         local u = type(c.user) == "string" and c.user or (type(c[1]) == "string" and c[1] or "")
         local txt = type(c.content) == "string" and c.content or (type(c[2]) == "string" and c[2] or "")
         local likes = tonumber(c.likes or c[3]) or 0
-        arr[#arr + 1] = { u, txt, likes }
+        local id = c.root_id or c.id or c[4]
+        local rc = tonumber(c.reply_count or c[5]) or 0
+        local rto = c.reply_to or c[6]
+        local row = { u, txt, likes }
+        if id and tostring(id) ~= "" then row[4] = tostring(id) end
+        if rc > 0 then row[5] = rc end
+        if type(rto) == "string" and rto ~= "" then row[6] = rto end
+        arr[#arr + 1] = row
     end
-    return { t = tonumber(data.total) or #arr, c = arr }
+    local rec = { t = tonumber(data.total) or #arr, c = arr }
+    if data.has_more ~= nil then rec.m = data.has_more == true end
+    if tonumber(data.page) and tonumber(data.page) > 1 then rec.p = tonumber(data.page) end
+    return rec
 end
 
 local function unpackComments(seg, rec)
     if not rec then return nil end
     local out = {}
     for _i, row in ipairs(rec.c or {}) do
-        out[#out + 1] = { user = row[1], content = row[2], likes = row[3] }
+        out[#out + 1] = {
+            user = row[1],
+            content = row[2],
+            likes = row[3],
+            id = row[4],
+            root_id = row[4],
+            reply_count = tonumber(row[5]) or 0,
+            reply_to = row[6],
+        }
     end
-    return { segment = tonumber(seg), page = 1, total = rec.t or #out, has_more = false, comments = out }
+    local total = rec.t or #out
+    local has_more = (rec.m == true) or (rec.m == nil and total > #out)
+    return {
+        segment = tonumber(seg),
+        page = tonumber(rec.p) or 1,
+        total = total,
+        has_more = has_more,
+        comments = out,
+    }
 end
 
 function Cache.getComments(book_id, cid, seg, _page)
@@ -164,6 +190,28 @@ function Cache.saveComments(book_id, cid, seg, _page, data)
     local p = chapterCommentPath(book_id, cid)
     local bag = readLua(p) or {}
     bag[s] = packComments(data)
+    return writeLua(p, bag)
+end
+
+function Cache.getReplies(book_id, cid, root_id)
+    local rid = tostring(root_id or "")
+    if rid == "" then return nil end
+    local bag = readLua(chapterCommentPath(book_id, cid))
+    if bag and type(bag._r) == "table" and bag._r[rid] then
+        local data = unpackComments(-1, bag._r[rid])
+        if data then data.root_id = rid end
+        return data
+    end
+    return nil
+end
+
+function Cache.saveReplies(book_id, cid, root_id, data)
+    local rid = tostring(root_id or "")
+    if rid == "" then return false end
+    local p = chapterCommentPath(book_id, cid)
+    local bag = readLua(p) or {}
+    if type(bag._r) ~= "table" then bag._r = {} end
+    bag._r[rid] = packComments(data)
     return writeLua(p, bag)
 end
 

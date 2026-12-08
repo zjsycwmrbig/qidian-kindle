@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.5.0
-// @description  双模式评论抓取引擎：支持【模拟点击（多页并行）】与【请求复用（单页高速，最低 0.1s + 条数改写）】自由切换；短轮询无阻塞、翻章静默预热、右下角实时进度条、严格让路真实请求，遇验证码仅上报。
+// @version      0.6.0
+// @description  单页请求复用评论引擎（原模拟点击模式已禁用保留代码）：最低 0.1s 间隔 + 条数改写，支持一级评论分页、子评论按需获取与预缓存（仅抓一级+子评首批），右下角实时进度条，遇验证码仅上报。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
 // @supportURL   https://github.com/zjsycwmrbig/qidian-kindle/issues
@@ -39,13 +39,16 @@
     WORKER_ID = 'w' + Math.random().toString(36).slice(2, 6);
   }
 
+  // Legacy simulate-click mode is disabled/deprecated in favor of single-tab request replay (code retained below).
+  const SIMULATE_MODE_DISABLED = true;
+
   const cfg = {
     get base() { return GM_getValue('bridge', 'http://127.0.0.1:8765'); },
     get token() { return GM_getValue('token', ''); },
     get commentMode() {
+      if (SIMULATE_MODE_DISABLED) return 'replay';
       const saved = GM_getValue('comment_fetch_mode', '');
       if (saved === 'replay' || saved === 'simulate') return saved;
-      // Migrate legacy experimental toggle seamlessly
       return GM_getValue('experimental_segment_replay', false) === true ? 'replay' : 'simulate';
     },
     get replaySegments() { return this.commentMode === 'replay'; },
@@ -71,11 +74,12 @@
     },
   };
   function setCommentMode(mode) {
-    const next = mode === 'replay' ? 'replay' : 'simulate';
+    const next = SIMULATE_MODE_DISABLED ? 'replay' : (mode === 'replay' ? 'replay' : 'simulate');
     GM_setValue('comment_fetch_mode', next);
     GM_setValue('experimental_segment_replay', next === 'replay');
     if (next !== 'replay') {
       segmentTemplate = null;
+      replyTemplate = null;
       releaseReplayLeader();
     }
     isStandby = false;
@@ -89,7 +93,11 @@
     const v = prompt('Token(与服务端 QD_AGENT_TOKEN/QD_TOKEN 一致,没有则留空)', cfg.token);
     if (v !== null) GM_setValue('token', v);
   });
-  GM_registerMenuCommand('切换评论获取模式 (模拟点击/请求复用)', () => {
+  GM_registerMenuCommand('切换评论获取模式 (当前锁定请求复用)', () => {
+    if (SIMULATE_MODE_DISABLED) {
+      alert(`原【模拟点击】模式已禁用（代码已保留）。\n当前固定使用【请求复用】单页模式（间隔 ${(cfg.replayIntervalMs / 1000).toFixed(1)}s，单次条数 ${cfg.prefetchPageSize || '原值'}）。`);
+      return;
+    }
     const next = cfg.replaySegments ? 'simulate' : 'replay';
     setCommentMode(next);
     alog('info', 'mode_switch', `mode=${next} interval=${cfg.idleIntervalMs}ms pageSize=${cfg.prefetchPageSize}`, true);
@@ -161,8 +169,9 @@
 
   // ---- capture the page's own XHR/fetch responses + event-driven waiters
   const norm = (u) => { const a = new URL(u, location.href); return a.host + a.pathname.replace(/\/+$/, ''); };
-  const captured = { url: norm(location.href), booklist: null, reviewsummary: null, reviewlists: new Map() };
+  const captured = { url: norm(location.href), booklist: null, reviewsummary: null, reviewlists: new Map(), replylists: new Map() };
   const segWaiters = new Map(); // seg -> [resolveFn, ...]
+  const replyWaiters = [];      // [{ matchId, resolve }, ...]
   const summaryWaiters = [];    // [resolveFn, ...]
   const idleTried = new Set();  // segments already attempted by idle prefetcher on current URL
   let idleDoneForUrl = '';
@@ -337,12 +346,13 @@
     const modeSel = document.createElement('select');
     modeSel.style.cssText = inpStyle;
     for (const [val, label] of [
-      ['simulate', '模拟点击（支持多页并行，0.8s ~ 30s）'],
-      ['replay', '请求复用（仅单页运行，最低 0.1s + 条数改写）'],
+      ['replay', '请求复用（单页高速，最低 0.1s + 条数改写）'],
+      ['simulate', '模拟点击（已禁用，仅保留旧逻辑）'],
     ]) {
       const opt = document.createElement('option');
       opt.value = val;
       opt.textContent = label;
+      if (SIMULATE_MODE_DISABLED && val === 'simulate') opt.disabled = true;
       if (cfg.commentMode === val) opt.selected = true;
       modeSel.appendChild(opt);
     }
@@ -535,12 +545,16 @@
     const cur = norm(location.href);
     if (captured.url !== cur) {
       segmentTemplate = null;
+      replyTemplate = null;
+      replySeedFailedUrl = '';
       lastProgressSnap = null;
       captured.url = cur;
       captured.booklist = null;
       captured.reviewsummary = null;
       captured.reviewlists.clear();
+      captured.replylists.clear();
       segWaiters.clear();
+      replyWaiters.length = 0;
       summaryWaiters.length = 0;
       idleTried.clear();
       idleDoneForUrl = '';
@@ -604,8 +618,91 @@
   const clickTimes = new Map(); // seg -> last click timestamp for exact XHR latency measurement
 
   let segmentTemplate = null;
+  let replyTemplate = null;
+  let replySeedFailedUrl = '';
   let probeSequence = 0;
   let pendingSizeProbe = null;
+  let pendingReplyProbe = null;
+
+  function replaceQueryParam(search, key, val) {
+    const clean = String(search || '').replace(/^\?/, '');
+    const fields = clean ? clean.split('&').filter(Boolean) : [];
+    let replaced = false;
+    for (let i = 0; i < fields.length; i++) {
+      const eq = fields[i].indexOf('=');
+      const k = eq >= 0 ? decodeURIComponent(fields[i].slice(0, eq)) : decodeURIComponent(fields[i]);
+      if (k === key) {
+        fields[i] = `${encodeURIComponent(key)}=${encodeURIComponent(String(val))}`;
+        replaced = true;
+      }
+    }
+    if (!replaced) fields.push(`${encodeURIComponent(key)}=${encodeURIComponent(String(val))}`);
+    return '?' + fields.join('&');
+  }
+
+  function extractReplyRows(json) {
+    const data = json && json.data;
+    if (!data) return null;
+    const rows = data.list || data.replyList || data.quoteReviewList || data.subList;
+    return Array.isArray(rows) ? rows : null;
+  }
+
+  function parseReplyUrlMeta(rawUrl) {
+    if (!rawUrl || !rawUrl.includes('chapterreview') || rawUrl.includes('/reviewsummary')) return null;
+    let url;
+    try { url = new URL(rawUrl, document.baseURI); } catch (e) { return null; }
+    if (!/(^|\.)qidian\.com$/i.test(url.hostname)) return null;
+    const params = url.searchParams;
+    const idParam = ['rootReviewId', 'rootId', 'parentReviewId', 'parentId', 'replyReviewId', 'reviewId'].find(k => params.has(k));
+    const isNonReviewList = !/\/chapterreview\/reviewlist\/?$/i.test(url.pathname);
+    if (!idParam && !isNonReviewList) return null;
+    const pageParam = ['page', 'pageIndex', 'pageNum', 'pageNo'].find(k => params.has(k)) || 'page';
+    const sizeParam = ['pageSize', 'page_size', 'pagesize', 'limit'].find(k => params.has(k)) || 'pageSize';
+    const rootId = idParam ? String(params.get(idParam) || '') : '';
+    const page = Number(params.get(pageParam) || 1) || 1;
+    return { url, params, idParam, pageParam, sizeParam, rootId, page };
+  }
+
+  function notifyReply(rootId, page, result) {
+    for (let i = replyWaiters.length - 1; i >= 0; i--) {
+      const w = replyWaiters[i];
+      if (!w.matchId || w.matchId === '*' || String(w.matchId) === String(rootId)) {
+        if (!w.matchPage || w.matchPage === page) {
+          replyWaiters.splice(i, 1);
+          try { w.resolve(result); } catch (e) { /* noop */ }
+        }
+      }
+    }
+  }
+
+  function waitReply(matchId, timeoutMs = 5500, matchPage = 1) {
+    if (matchId && matchId !== '*') {
+      const hit = captured.replylists.get(`${matchId}:${matchPage}`);
+      if (hit) return Promise.resolve({ ok: true, json: hit, rootId: String(matchId), layer: 'cache' });
+    }
+    return new Promise((resolve) => {
+      let done = false;
+      const entry = {
+        matchId: matchId || '*',
+        matchPage,
+        resolve: (res) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve(res);
+        },
+      };
+      const timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        const idx = replyWaiters.indexOf(entry);
+        if (idx >= 0) replyWaiters.splice(idx, 1);
+        resolve({ ok: false, reason: 'timeout' });
+      }, timeoutMs);
+      replyWaiters.push(entry);
+    });
+  }
+
   async function prefetchClick(el, seg, source, timeout) {
     // Only rewrite pageSize / seed template in replay mode; simulate mode keeps pure unmodified page clicks.
     const probe = cfg.replaySegments
@@ -626,43 +723,76 @@
   }
 
   function prepareSizeProbe(rawUrl, method, layer) {
+    if (String(method).toUpperCase() !== 'GET') return null;
+
+    // 1) Level-1 reviewlist template + pageSize probe
     const probe = pendingSizeProbe;
-    if (!probe || probe.matched || probe.chapter !== location.pathname || !rawUrl.includes('/chapterreview/reviewlist')) return null;
-    const url = new URL(rawUrl, document.baseURI);
-    const params = url.searchParams;
-    if (!/(^|\.)qidian\.com$/i.test(url.hostname) || !/\/chapterreview\/reviewlist\/?$/.test(url.pathname)
-        || params.get('segmentId') !== String(probe.seg) || (params.get('page') || '1') !== '1') return null;
-    if (String(method).toUpperCase() !== 'GET') {
-      alog('info', 'size_probe_skip', `seg=${probe.seg} method=${method} layer=${layer}`);
-      return null;
-    }
-    const key = ['pageSize', 'page_size', 'pagesize', 'limit'].find(k => params.has(k)) || 'pageSize';
-    const old = params.get(key);
-    const details = `id=${probe.id} source=${probe.source} seg=${probe.seg} layer=${layer} page=1 key=${key} original=${old ?? 'absent'} requested=${probe.size || 'original'}`;
-    probe.matched = true;
-    alog('info', 'size_probe_request', details);
-    // Preserve the original encoding of every unrelated query field.
-    if (probe.size && old !== String(probe.size)) {
-      const fields = url.search.slice(1).split('&').filter(Boolean);
-      if (old === null) fields.push(key + '=' + probe.size);
-      else {
-        for (let i = 0; i < fields.length; i++) {
-          if (new URLSearchParams(fields[i]).has(key)) fields[i] = key + '=' + probe.size;
+    if (probe && !probe.matched && probe.chapter === location.pathname && rawUrl.includes('/chapterreview/reviewlist')) {
+      const url = new URL(rawUrl, document.baseURI);
+      const params = url.searchParams;
+      if (/(^|\.)qidian\.com$/i.test(url.hostname) && /\/chapterreview\/reviewlist\/?$/.test(url.pathname)
+          && params.get('segmentId') === String(probe.seg) && (params.get('page') || '1') === '1') {
+        const key = ['pageSize', 'page_size', 'pagesize', 'limit'].find(k => params.has(k)) || 'pageSize';
+        const old = params.get(key);
+        const details = `id=${probe.id} source=${probe.source} seg=${probe.seg} layer=${layer} page=1 key=${key} original=${old ?? 'absent'} requested=${probe.size || 'original'}`;
+        probe.matched = true;
+        alog('info', 'size_probe_request', details);
+        if (probe.size && old !== String(probe.size)) {
+          url.search = replaceQueryParam(url.search, key, probe.size);
         }
+        const effectiveUrl = probe.size && old !== String(probe.size) ? url.href : rawUrl;
+        const candidate = cfg.replaySegments && probe.seg >= 0 && url.protocol === 'https:' &&
+          params.getAll('segmentId').length === 1 && /[?&]segmentId=\d+(?:&|$)/.test(url.search)
+          ? { chapter: probe.chapter, seg: probe.seg, url: url.href, size: probe.size, headers: new Headers() } : null;
+        return { kind: 'segment', url: effectiveUrl, details, candidate };
       }
-      url.search = fields.join('&');
     }
-    const effectiveUrl = probe.size && old !== String(probe.size) ? url.href : rawUrl;
-    const candidate = cfg.replaySegments && probe.seg >= 0 && url.protocol === 'https:' &&
-      params.getAll('segmentId').length === 1 && /[?&]segmentId=\d+(?:&|$)/.test(url.search)
-      ? { chapter: probe.chapter, seg: probe.seg, url: url.href, size: probe.size, headers: new Headers() } : null;
-    return { url: effectiveUrl, details, candidate };
+
+    // 2) Sub-comment (reply) request auto-discovery + template capture (both seeded and manual clicks!)
+    const rmeta = parseReplyUrlMeta(rawUrl);
+    if (rmeta && cfg.replaySegments && rmeta.url.protocol === 'https:') {
+      const size = cfg.prefetchPageSize;
+      const old = rmeta.params.get(rmeta.sizeParam);
+      let effectiveUrl = rawUrl;
+      if (pendingReplyProbe && size && rmeta.page === 1 && old !== String(size)) {
+        rmeta.url.search = replaceQueryParam(rmeta.url.search, rmeta.sizeParam, size);
+        effectiveUrl = rmeta.url.href;
+      }
+      const candidate = rmeta.idParam && rmeta.rootId ? {
+        chapter: location.pathname,
+        url: rmeta.url.href,
+        idParam: rmeta.idParam,
+        pageParam: rmeta.pageParam,
+        sizeParam: rmeta.sizeParam,
+        size,
+        rootId: rmeta.rootId,
+        headers: new Headers(),
+      } : null;
+      return {
+        kind: 'reply',
+        url: effectiveUrl,
+        details: `reply path=${rmeta.url.pathname} rootId=${rmeta.rootId || '?'} page=${rmeta.page} layer=${layer}`,
+        candidate,
+      };
+    }
+    return null;
   }
 
   function logSizeResponse(probe, status, body) {
     if (!probe) return;
     let json;
     try { json = JSON.parse(body); } catch (e) { /* network or non-JSON response */ }
+    if (probe.kind === 'reply') {
+      const rows = extractReplyRows(json);
+      if (probe.candidate && cfg.replaySegments && probe.candidate.chapter === location.pathname &&
+          status === 200 && json?.code === 0 && Array.isArray(rows)) {
+        replyTemplate = probe.candidate;
+        replyTemplate.ids = new Set(rows.map(c => String(c?.reviewId || c?.replyId || '')).filter(Boolean));
+        replySeedFailedUrl = '';
+        alog('info', 'reply_template', `path=${new URL(replyTemplate.url).pathname} idParam=${replyTemplate.idParam} pageParam=${replyTemplate.pageParam} rootId=${replyTemplate.rootId} rows=${rows.length}`, true);
+      }
+      return;
+    }
     const data = json && json.data;
     const rows = data && Array.isArray(data.list) ? data.list : null;
     if (probe.candidate && cfg.replaySegments && probe.candidate.chapter === location.pathname &&
@@ -693,6 +823,23 @@
           notifySummary(captured.reviewsummary);
           scheduleIdlePrefetch(3000);
         }
+      } else if (parseReplyUrlMeta(url)) {
+        const rm = parseReplyUrlMeta(url);
+        if (httpStatus === 0 || httpStatus >= 400) {
+          alog('warn', 'reply_http_err', `layer=${layer} rootId=${rm.rootId} status=${httpStatus}`, true);
+          notifyReply(rm.rootId, rm.page, { ok: false, reason: `http_${httpStatus}` });
+          return;
+        }
+        const json = JSON.parse(text);
+        if (json && typeof json.code === 'number' && json.code !== 0) {
+          alog('warn', 'reply_api_err', `layer=${layer} rootId=${rm.rootId} code=${json.code}`, true);
+          notifyReply(rm.rootId, rm.page, { ok: false, reason: `api_${json.code}` });
+          return;
+        }
+        const rows = extractReplyRows(json) || [];
+        if (rm.rootId) captured.replylists.set(`${rm.rootId}:${rm.page}`, json);
+        alog('info', 'hook_reply', `layer=${layer} rootId=${rm.rootId} p=${rm.page} rows=${rows.length} total=${(json.data || {}).total ?? '?'} isEnd=${(json.data || {}).isEnd ?? '?'}`);
+        notifyReply(rm.rootId, rm.page, { ok: true, json, rootId: rm.rootId, page: rm.page, layer });
       } else if (url.includes('/chapterreview/reviewlist')) {
         const m = /segmentId=(-?\d+)/.exec(url);
         const seg = m ? +m[1] : null;
@@ -1246,36 +1393,206 @@
     return cached();
   }
 
-  async function replaySegment(seg, source) {
+  async function replaySegment(seg, source, page = 1) {
     const template = segmentTemplate;
+    const pno = Math.max(1, Number(page) || 1);
     if (!cfg.replaySegments || !origFetch || !readResponseText || !template || template.chapter !== location.pathname ||
-        seg < 0 || seg === template.seg || template.size !== cfg.prefetchPageSize) return null;
+        seg < 0 || (pno === 1 && seg === template.seg) || template.size !== cfg.prefetchPageSize) return null;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5500);
     try {
       const url = new URL(template.url);
-      url.search = url.search.replace(/([?&]segmentId=)\d+(?=&|$)/, (_, prefix) => prefix + seg);
-      alog('info', 'segment_replay_request', 'source=' + source + ' from=' + template.seg + ' to=' + seg + ' pageSize=' + (template.size || 'original'));
+      url.search = replaceQueryParam(url.search, 'segmentId', seg);
+      url.search = replaceQueryParam(url.search, 'page', pno);
+      alog('info', 'segment_replay_request', `source=${source} from=${template.seg} to=${seg} page=${pno} pageSize=${template.size || 'original'}`);
       const response = await origFetch.call(W, url.href, {
         headers: template.headers, credentials: template.credentials, signal: controller.signal, redirect: 'error', cache: 'no-store',
       });
       if (!response.ok) throw new Error('HTTP ' + response.status);
       const json = JSON.parse(await readResponseText.call(response));
       const rows = json?.data?.list;
-      if (json?.code !== 0 || !Array.isArray(rows) || !rows.length) throw new Error('invalid list or code=' + json?.code);
-      if (rows.some(c => c?.reviewId == null || template.ids.has(String(c.reviewId)) ||
-          (c.segmentId != null && Number(c.segmentId) !== seg))) throw new Error('segment mismatch');
+      if (json?.code !== 0 || !Array.isArray(rows)) throw new Error('invalid list or code=' + json?.code);
+      if (pno === 1) {
+        if (!rows.length) throw new Error('empty page 1');
+        if (rows.some(c => c?.reviewId == null || template.ids.has(String(c.reviewId)) ||
+            (c.segmentId != null && Number(c.segmentId) !== seg))) throw new Error('segment mismatch');
+      } else if (rows.length > 0) {
+        const p1Rows = ((captured.reviewlists.get(seg) || [])[0]?.data?.list) || [];
+        const p1Ids = new Set(p1Rows.map(c => String(c?.reviewId || '')).filter(Boolean));
+        if (p1Ids.size > 0 && rows.every(c => p1Ids.has(String(c?.reviewId || '')))) {
+          throw new Error('page duplicate mismatch');
+        }
+      }
       if (template.chapter !== location.pathname || !cfg.replaySegments || hasCaptcha()) return null;
       const pages = captured.reviewlists.get(seg) || [];
-      pages[0] = json;
+      pages[pno - 1] = json;
       captured.reviewlists.set(seg, pages);
-      alog('info', 'segment_replay_ok', 'source=' + source + ' from=' + template.seg + ' to=' + seg + ' rows=' + rows.length + ' total=' + (json.data.total ?? '?') + ' isEnd=' + (json.data.isEnd ?? '?'));
+      alog('info', 'segment_replay_ok', `source=${source} from=${template.seg} to=${seg} page=${pno} rows=${rows.length} total=${json.data.total ?? '?'} isEnd=${json.data.isEnd ?? '?'}`);
       return { ok: true, json };
     } catch (err) {
-      if (segmentTemplate === template) segmentTemplate = null;
-      alog('warn', 'segment_replay_fallback', 'source=' + source + ' seg=' + seg + ' reason=' + err.message);
+      if (pno === 1 && segmentTemplate === template) segmentTemplate = null;
+      alog('warn', 'segment_replay_fallback', `source=${source} seg=${seg} page=${pno} reason=${err.message}`);
       return null;
     } finally { clearTimeout(timeout); }
+  }
+
+  function findReplyTrigger(targetRootId) {
+    const drawerRoots = Array.from(document.querySelectorAll('[class*="drawer"], [class*="comment"], [class*="review"]'))
+      .filter((el) => el.querySelectorAll && el.getBoundingClientRect && el.getBoundingClientRect().height > 120);
+    const scope = drawerRoots.length ? drawerRoots : [document.body];
+    const targetRe = /(\d+\s*条回复|查看.*回复|展开.*回复|回复\s*\(\s*\d+\s*\))/;
+    let firstAny = null;
+    for (const root of scope) {
+      if (!root) continue;
+      const nodes = root.querySelectorAll('a, button, span, div');
+      for (const el of nodes) {
+        if (el.children && el.children.length > 3) continue;
+        const txt = (el.textContent || '').trim();
+        if (!txt || txt.length > 24) continue;
+        if (!targetRe.test(txt)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 12 || r.height < 8) continue;
+        if (targetRootId) {
+          const card = el.closest('[data-review-id], [data-id], li, [class*="item"], [class*="review"]');
+          const cardId = card && (card.getAttribute('data-review-id') || card.getAttribute('data-id') || '');
+          if (cardId && String(cardId) === String(targetRootId)) return el;
+        }
+        if (!firstAny) firstAny = el;
+      }
+    }
+    return firstAny;
+  }
+
+  async function seedReplyTemplate(seg, targetRootId) {
+    if (replyTemplate && replyTemplate.chapter === location.pathname) return true;
+    const chapter = location.pathname;
+    // Open the segment drawer so at least one reply button renders in DOM
+    if (seg >= 0) {
+      const bubble = findCommentBubble(seg);
+      if (bubble) {
+        triggerClick(bubble);
+        await sleep(350);
+      }
+    }
+    const trigger = await waitFor(() => findReplyTrigger(targetRootId), 2600);
+    if (!trigger || location.pathname !== chapter) {
+      replySeedFailedUrl = captured.url;
+      alog('warn', 'reply_seed_miss', `seg=${seg} target=${targetRootId || '-'}`);
+      return false;
+    }
+    pendingReplyProbe = { chapter, targetRootId };
+    try {
+      const w = waitReply('*', 5000, 1);
+      triggerClick(trigger);
+      const res = await w;
+      if (res && res.ok && replyTemplate && replyTemplate.chapter === chapter) {
+        alog('info', 'reply_seed_ok', `seg=${seg} rootId=${res.rootId || '-'}`);
+        return true;
+      }
+      replySeedFailedUrl = captured.url;
+      alog('warn', 'reply_seed_timeout', `seg=${seg} reason=${res ? res.reason : 'none'}`);
+      return false;
+    } finally {
+      pendingReplyProbe = null;
+      dismissOverlays();
+    }
+  }
+
+  async function replayReplies(rootId, seg, page = 1, source = 'reply') {
+    const template = replyTemplate;
+    const rid = String(rootId || '');
+    const pno = Math.max(1, Number(page) || 1);
+    if (!cfg.replaySegments || !origFetch || !readResponseText || !template || template.chapter !== location.pathname || !rid) {
+      return null;
+    }
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5500);
+    try {
+      const url = new URL(template.url);
+      url.search = replaceQueryParam(url.search, template.idParam, rid);
+      url.search = replaceQueryParam(url.search, template.pageParam, pno);
+      if (url.searchParams.has('segmentId') && seg >= 0) {
+        url.search = replaceQueryParam(url.search, 'segmentId', seg);
+      }
+      alog('info', 'reply_replay_request', `source=${source} rootId=${rid} page=${pno}`);
+      const response = await origFetch.call(W, url.href, {
+        headers: template.headers, credentials: template.credentials, signal: controller.signal, redirect: 'error', cache: 'no-store',
+      });
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      const json = JSON.parse(await readResponseText.call(response));
+      const rows = extractReplyRows(json);
+      if (json?.code !== 0 || !Array.isArray(rows)) throw new Error('invalid reply list or code=' + json?.code);
+      if (pno > 1 && rows.length > 0) {
+        const p1Rows = extractReplyRows(captured.replylists.get(`${rid}:1`)) || [];
+        const p1Ids = new Set(p1Rows.map(c => String(c?.reviewId || c?.replyId || '')).filter(Boolean));
+        if (p1Ids.size > 0 && rows.every(c => p1Ids.has(String(c?.reviewId || c?.replyId || '')))) {
+          throw new Error('reply page duplicate mismatch');
+        }
+      }
+      if (template.chapter !== location.pathname || hasCaptcha()) return null;
+      captured.replylists.set(`${rid}:${pno}`, json);
+      alog('info', 'reply_replay_ok', `source=${source} rootId=${rid} page=${pno} rows=${rows.length} total=${(json.data || {}).total ?? '?'} isEnd=${(json.data || {}).isEnd ?? '?'}`);
+      return { ok: true, json };
+    } catch (err) {
+      if (pno === 1 && replyTemplate === template) replyTemplate = null;
+      alog('warn', 'reply_replay_err', `source=${source} rootId=${rid} page=${pno} reason=${err.message}`);
+      return null;
+    } finally { clearTimeout(timeout); }
+  }
+
+  // Requirement 3: Prefetch ONLY the first batch (page=1) of sub-comments for level-1 comments with reply_count > 0.
+  // Never fetches page 2+ and never recurses!
+  async function prefetchSegmentRepliesPage1(ids, seg, level1Json, cachedReplyIds, source, collectMap = null) {
+    const chapter = location.pathname;
+    const rows = (level1Json && level1Json.data && Array.isArray(level1Json.data.list)) ? level1Json.data.list : [];
+    const skip = new Set((cachedReplyIds || []).map(String));
+    const todo = [];
+    for (const c of rows) {
+      const rc = Number(c && c.rootReviewReplyCount || 0);
+      const rid = String(c && (c.rootReviewId || c.reviewId) || '');
+      if (rc > 0 && rid && !skip.has(rid)) {
+        skip.add(rid);
+        todo.push(rid);
+      }
+    }
+    if (todo.length === 0) return 0;
+
+    // Seed replyTemplate at most once per chapter; if seeding fails, skip gracefully without breaking level-1 prefetch.
+    if (!replyTemplate || replyTemplate.chapter !== chapter) {
+      if (replySeedFailedUrl === captured.url) return 0;
+      if (busy || hasCaptcha() || location.pathname !== chapter) return 0;
+      const seeded = await seedReplyTemplate(seg, todo[0]);
+      if (!seeded || location.pathname !== chapter) return 0;
+    }
+
+    let fetched = 0;
+    for (let i = 0; i < todo.length; i++) {
+      if ((source === 'idle_reply' && busy) || hasCaptcha() || location.pathname !== chapter) break;
+      const rid = todo[i];
+      let rjson = captured.replylists.get(`${rid}:1`) || null;
+      if (!rjson) {
+        const res = await replayReplies(rid, seg, 1, source);
+        rjson = res && res.ok ? res.json : null;
+      }
+      if (rjson) {
+        fetched++;
+        if (collectMap) {
+          collectMap[rid] = rjson;
+        } else if (ids) {
+          try {
+            await api('POST', '/agent/prefetch_reply', {
+              worker_id: WORKER_ID,
+              book_id: ids.bookId,
+              chapter_id: ids.chapterId,
+              root_id: rid,
+              payload: rjson,
+            }, 8000);
+          } catch (e) { /* ignore transient upload err */ }
+        }
+      }
+      if (i + 1 < todo.length) await sleep(cfg.replayIntervalMs);
+    }
+    return fetched;
   }
 
   // Smooth paced sequential capture: 1 segment at a time with lightweight CSS (no animations/avatars),
@@ -1534,7 +1851,7 @@
 
       // AWAIT bridge upload so connection pool never backs up and drops prefetch_comment!
       try {
-        await api('POST', '/agent/prefetch_comment', {
+        const up = await api('POST', '/agent/prefetch_comment', {
           worker_id: WORKER_ID,
           book_id: ids.bookId,
           chapter_id: ids.chapterId,
@@ -1542,6 +1859,10 @@
           payload: payloadJson,
         }, 10000);
         idleFailStreak = 0;
+        // Also prefetch ONLY page 1 of sub-comments for level-1 comments with replies (non-recursive).
+        if (!busy && cfg.replaySegments && location.pathname === idleChapter) {
+          await prefetchSegmentRepliesPage1(ids, next.seg, payloadJson, up && up.cached_replies, 'idle_reply');
+        }
         lastProgressSnap = { done: doneCnt, total, url: captured.url };
         if (!busy) {
           setBadge(
@@ -1595,16 +1916,69 @@
         const segs = pickFilteredSegments(captured.reviewsummary, step.comment_filter);
         out.comments_expected = segs.length;
         out.comments = await captureSegmentsFast(segs, jobId);
+        // Also bundle page-1 sub-comments for cached level-1 comments (non-recursive).
+        const repliesOut = {};
+        if (cfg.replaySegments && !hasCaptcha()) {
+          for (const [segK, lists] of Object.entries(out.comments || {})) {
+            if (hasCaptcha()) break;
+            if (lists && lists[0]) {
+              await prefetchSegmentRepliesPage1(null, Number(segK), lists[0], [], 'batch_reply', repliesOut);
+            }
+          }
+        }
+        if (Object.keys(repliesOut).length > 0) out.replies = repliesOut;
       }
       return out;
     },
     async comments(step) {
       if (!(await waitFor(() => document.querySelector('main p')))) throw new Error('等待正文超时');
-      if (!captured.reviewsummary && !findCommentBubble(step.segment)) {
-        await Promise.race([waitSummary(4500), waitFor(() => findCommentBubble(step.segment), 4500)]);
+      const seg = Number(step.segment);
+      const page = Math.max(1, Number(step.page) || 1);
+      if (!captured.reviewsummary && !findCommentBubble(seg)) {
+        await Promise.race([waitSummary(4500), waitFor(() => findCommentBubble(seg), 4500)]);
       }
-      const lists = await clickAndCaptureComments(step.segment, step.page || 1);
-      return { reviewlists: lists };
+      // Fast single-page replay path (works for BOTH page=1 and page>=2!)
+      const arr = captured.reviewlists.get(seg) || [];
+      if (arr[page - 1]) return { reviewlist: arr[page - 1] };
+      if (cfg.replaySegments && seg >= 0) {
+        setBadge(`${cfg.modeTag} 拉评 #${seg} P${page}…`);
+        if (segmentTemplate && segmentTemplate.chapter === location.pathname) {
+          const rep = await replaySegment(seg, page > 1 ? 'fg_page' : 'fg', page);
+          if (rep && rep.ok && rep.json) return { reviewlist: rep.json };
+        }
+        // Seed template via 1 click on this segment if not seeded yet
+        const el = await waitFor(() => findCommentBubble(seg), 5000);
+        if (el) {
+          const seedRes = await prefetchClick(el, seg, 'fg_seed', 6500);
+          if (page === 1 && seedRes && seedRes.ok && seedRes.json) return { reviewlist: seedRes.json };
+          if (page > 1 && segmentTemplate && segmentTemplate.chapter === location.pathname) {
+            const rep2 = await replaySegment(seg, 'fg_page', page);
+            if (rep2 && rep2.ok && rep2.json) return { reviewlist: rep2.json };
+          }
+        }
+      }
+      // Preserved legacy fallback path (in case seg=-1 or replay page mismatch)
+      const lists = await clickAndCaptureComments(seg, page);
+      return lists[page - 1] ? { reviewlist: lists[page - 1] } : { reviewlists: lists };
+    },
+    async replies(step) {
+      if (!(await waitFor(() => document.querySelector('main p')))) throw new Error('等待正文超时');
+      const seg = Number(step.segment);
+      const rid = String(step.root_id || '');
+      const page = Math.max(1, Number(step.page) || 1);
+      if (!rid) throw new Error('缺少 root_id');
+      const hit = captured.replylists.get(`${rid}:${page}`);
+      if (hit) return { replylist: hit };
+      setBadge(`${cfg.modeTag} 拉子评 P${page}…`);
+      if (!replyTemplate || replyTemplate.chapter !== location.pathname) {
+        const seeded = await seedReplyTemplate(seg, rid);
+        const afterSeed = captured.replylists.get(`${rid}:${page}`);
+        if (afterSeed) return { replylist: afterSeed };
+        if (!seeded) throw new Error(`未捕获到子评论模板 root_id=${rid}`);
+      }
+      const rep = await replayReplies(rid, seg, page, 'fg_reply');
+      if (rep && rep.ok && rep.json) return { replylist: rep.json };
+      throw new Error(`获取子评论失败 root_id=${rid} page=${page}`);
     },
   };
 
@@ -1734,7 +2108,7 @@
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', `v0.5.0 mode=${cfg.commentMode} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
+  alog('info', 'boot', `v0.6.0 mode=${cfg.commentMode} simDisabled=${SIMULATE_MODE_DISABLED} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }

@@ -236,6 +236,56 @@ def parse_review_list(payload: dict[str, Any], segment: int, page: int) -> dict[
     }
 
 
+def parse_reply_list(payload: dict[str, Any], root_id: str, page: int) -> dict[str, Any]:
+    data = payload.get("data") or {}
+    raw_rows = (
+        data.get("list")
+        or data.get("replyList")
+        or data.get("quoteReviewList")
+        or data.get("subList")
+        or []
+    )
+    replies = []
+    for c in raw_rows:
+        if not isinstance(c, dict):
+            continue
+        rid = c.get("reviewId") or c.get("replyId") or c.get("id") or ""
+        reply_to = (
+            c.get("replyNickName")
+            or c.get("toNickName")
+            or c.get("replyToNickName")
+            or c.get("quoteNickName")
+            or c.get("quoteUserName")
+            or None
+        )
+        replies.append({
+            "id": str(rid),
+            "root_id": str(c.get("rootReviewId") or root_id),
+            "user": c.get("nickName") or c.get("userName") or "",
+            "reply_to": reply_to,
+            "content": c.get("content") or "",
+            "quote": c.get("quoteContent") or None,
+            "likes": int(c.get("likeCount") or 0),
+            "reply_count": 0,
+            "ip": c.get("ipAddress") or None,
+            "time": _fmt_time(c.get("createTimestamp"), c.get("createTime")),
+        })
+    total = int(data.get("total") or data.get("replyCount") or data.get("totalCount") or len(replies))
+    if "isEnd" in data:
+        has_more = not bool(data.get("isEnd"))
+    elif "hasMore" in data:
+        has_more = bool(data.get("hasMore"))
+    else:
+        has_more = bool(replies) and (page * max(20, len(replies)) < total)
+    return {
+        "root_id": str(root_id),
+        "page": page,
+        "total": total,
+        "has_more": has_more,
+        "comments": replies,
+    }
+
+
 def parse_jsonp(text: str) -> dict[str, Any]:
     m = re.search(r"\((\{.*\})\)\s*;?\s*$", text, re.S)
     if not m:

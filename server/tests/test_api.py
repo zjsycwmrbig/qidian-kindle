@@ -228,3 +228,51 @@ def test_replay_mode_single_tab_leader(tmp_path):
     c.post("/agent/release_leader", headers=hdr, json={"worker_id": "w1"})
     j2_after = c.get("/agent/job?wait=0&worker_id=w2&mode=replay", headers=hdr).json()
     assert j2_after["idle"] is True and not j2_after.get("standby")
+
+
+def test_comment_page2_and_replies_prefetch(tmp_path):
+    app = create_app(Settings(token="t", cache_dir=tmp_path, min_nav_interval=0))
+    c = TestClient(app)
+    hdr = {"X-Token": "t"}
+
+    # Prefetch reply page 1 -> served immediately on GET .../replies?page=1
+    pr = c.post("/agent/prefetch_reply", headers=hdr, json={
+        "worker_id": "w1", "book_id": "100", "chapter_id": "200", "root_id": "999001",
+        "payload": {"code": 0, "data": {"total": 3, "isEnd": 0, "list": [
+            {"reviewId": "999002", "rootReviewId": "999001", "nickName": "回帖人", "replyNickName": "楼主", "content": "子评论1", "likeCount": 5}
+        ]}},
+    })
+    assert pr.status_code == 200 and pr.json()["saved"] is True
+
+    r1 = c.get("/books/100/chapters/200/comments/999001/replies?segment=5&page=1", headers=hdr)
+    assert r1.status_code == 200
+    body = r1.json()
+    assert body["root_id"] == "999001" and body["total"] == 3 and body["has_more"] is True
+    assert body["comments"][0]["user"] == "回帖人" and body["comments"][0]["reply_to"] == "楼主"
+
+    # Prefetch comment with rootReviewReplyCount>0 returns already-cached reply ids
+    pc = c.post("/agent/prefetch_comment", headers=hdr, json={
+        "worker_id": "w1", "book_id": "100", "chapter_id": "200", "segment": 5,
+        "payload": {"code": 0, "data": {"total": 10, "isEnd": 0, "list": [
+            {"reviewId": "999001", "nickName": "楼主", "content": "主评", "rootReviewReplyCount": 3}
+        ]}},
+    })
+    assert pc.status_code == 200 and "999001" in pc.json()["cached_replies"]
+
+    # Foreground page=2 comment via single-page `reviewlist` payload
+    import threading
+    def worker():
+        j = c.get("/agent/job?wait=5&worker_id=w1&mode=replay", headers=hdr).json()
+        assert j["step"]["kind"] == "comments" and j["step"]["page"] == 2
+        c.post("/agent/result", headers=hdr, json={
+            "job_id": j["job_id"], "worker_id": "w1", "ok": True,
+            "payload": {"reviewlist": {"code": 0, "data": {"total": 10, "isEnd": 1, "list": [
+                {"reviewId": "999010", "nickName": "二页读者", "content": "第二页评论", "likeCount": 1}
+            ]}}},
+        })
+    t = threading.Thread(target=worker)
+    t.start()
+    p2 = c.get("/books/100/chapters/200/comments?segment=5&page=2", headers=hdr)
+    t.join(timeout=5)
+    assert p2.status_code == 200 and p2.json()["page"] == 2 and p2.json()["has_more"] is False
+    assert p2.json()["comments"][0]["content"] == "第二页评论"

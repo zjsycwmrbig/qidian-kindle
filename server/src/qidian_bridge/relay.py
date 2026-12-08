@@ -67,6 +67,7 @@ class Relay:
         self._prefetch_claims: dict[tuple[str, str, int], tuple[str, float]] = {}  # (bid,cid,seg)->(wid,exp)
         self._cached_cm_keys: set[tuple[str, str, int]] = set()
         self._scanned_cm_chapters: set[tuple[str, str]] = set()
+        self._cached_rp_keys: set[tuple[str, str, str]] = set()
         self._replay_leader: tuple[str, float] | None = None  # (worker_id, expire_ts)
         self._load_batch_state()
 
@@ -372,6 +373,28 @@ class Relay:
         self._cached_cm_keys.add((bid, cid, seg))
         return True
 
+    def store_prefetched_reply(self, book_id: str, chapter_id: str, root_id: str, raw_json: dict[str, Any]) -> bool:
+        self._check_id(book_id, chapter_id, root_id)
+        bid, cid, rid = str(book_id), str(chapter_id), str(root_id)
+        key = ("rp", bid, cid, rid, 1)
+        if self._cached(key, 86400 * 7) is not None:
+            self._cached_rp_keys.add((bid, cid, rid))
+            return False
+        parsed = parsers.parse_reply_list(raw_json, rid, 1)
+        self._store(key, parsed)
+        self._cached_rp_keys.add((bid, cid, rid))
+        return True
+
+    def cached_reply_ids(self, book_id: str, chapter_id: str, root_ids: list[str]) -> list[str]:
+        bid, cid = str(book_id), str(chapter_id)
+        hits = []
+        for rid in root_ids:
+            rs = str(rid)
+            if (bid, cid, rs) in self._cached_rp_keys or self._cached(("rp", bid, cid, rs, 1), 86400 * 7) is not None:
+                self._cached_rp_keys.add((bid, cid, rs))
+                hits.append(rs)
+        return hits
+
     # ------------------------------------------------------------ agent side
     def _pick_job_for(self, worker_id: str, cur_url: str | None = None) -> dict[str, Any] | None:
         # Priority 1: foreground Kindle request
@@ -515,7 +538,17 @@ class Relay:
                 if lists:
                     parsed = parsers.parse_review_list(lists[0], seg, 1)
                     self._store(("cm", book_id, chapter_id, seg, 1), parsed)
+                    self._cached_cm_keys.add((str(book_id), str(chapter_id), seg))
                     cmt_saved += 1
+            except Exception:  # noqa: BLE001
+                continue
+        raw_replies = p.get("replies") or {}
+        for rid_str, rjson in raw_replies.items():
+            try:
+                if rid_str and rjson:
+                    parsed_r = parsers.parse_reply_list(rjson, str(rid_str), 1)
+                    self._store(("rp", book_id, chapter_id, str(rid_str), 1), parsed_r)
+                    self._cached_rp_keys.add((str(book_id), str(chapter_id), str(rid_str)))
             except Exception:  # noqa: BLE001
                 continue
         cmt_expected = int(p.get("comments_expected") or cmt_saved)
@@ -816,10 +849,44 @@ class Relay:
         step = {"kind": "comments", "url": f"https://www.qidian.com/chapter/{book_id}/{chapter_id}/",
                 "segment": segment, "page": page_no}
         res = await self.run("comments", step, lambda r: None)
+        raw_one = res[0].get("reviewlist")
+        if raw_one is not None:
+            parsed = parsers.parse_review_list(raw_one, segment, page_no)
+            if page_no == 1:
+                self._cached_cm_keys.add((str(book_id), str(chapter_id), int(segment)))
+            return self._store(key, parsed)
         lists = res[0].get("reviewlists") or []
         if len(lists) < page_no:
             return {"segment": segment, "page": page_no, "total": 0, "has_more": False, "comments": []}
-        return self._store(key, parsers.parse_review_list(lists[page_no - 1], segment, page_no))
+        parsed = parsers.parse_review_list(lists[page_no - 1], segment, page_no)
+        if page_no == 1:
+            self._cached_cm_keys.add((str(book_id), str(chapter_id), int(segment)))
+        return self._store(key, parsed)
+
+    async def replies(
+        self, book_id: str, chapter_id: str, root_id: str, segment: int, page_no: int, refresh: bool = False
+    ) -> dict[str, Any]:
+        self._check_id(book_id, chapter_id, root_id)
+        if page_no < 1:
+            raise BadRequest("page must be >= 1")
+        key = ("rp", book_id, chapter_id, str(root_id), page_no)
+        if (hit := self._cached(key, 86400 * 7, refresh)) is not None:
+            return hit
+        step = {
+            "kind": "replies",
+            "url": f"https://www.qidian.com/chapter/{book_id}/{chapter_id}/",
+            "segment": segment,
+            "root_id": str(root_id),
+            "page": page_no,
+        }
+        res = await self.run("replies", step, lambda r: None)
+        raw = res[0].get("replylist")
+        if not raw:
+            return {"root_id": str(root_id), "page": page_no, "total": 0, "has_more": False, "comments": []}
+        parsed = parsers.parse_reply_list(raw, str(root_id), page_no)
+        if page_no == 1:
+            self._cached_rp_keys.add((str(book_id), str(chapter_id), str(root_id)))
+        return self._store(key, parsed)
 
     @staticmethod
     def _check_id(*ids: str) -> None:
