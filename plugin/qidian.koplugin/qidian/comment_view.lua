@@ -145,8 +145,11 @@ local function buildCommentRow(view, c, content_w, interactive)
         user = user .. " ▸ " .. reply_to
     end
     local likes = tonumber(c.likes) or 0
+    local meta_txt = has_replies
+        and string.format("评 %d  赞 %d", rc, likes)
+        or ("赞 " .. tostring(likes))
     local likes_w = TextWidget:new{
-        text = "赞 " .. tostring(likes),
+        text = meta_txt,
         face = Font:getFace("x_smallinfofont", likes_sz),
         fgcolor = Blitbuffer.COLOR_DARK_GRAY,
     }
@@ -176,29 +179,6 @@ local function buildCommentRow(view, c, content_w, interactive)
         VerticalSpan:new{ width = s(2) },
         body,
     }
-
-    if has_replies then
-        -- Distinct bordered reply pill so clickable comments with sub-comments stand out clearly on e-ink.
-        local pill_txt = TextWidget:new{
-            text = string.format("↳ 查看 %d 条子评论 ▸", rc),
-            face = Font:getFace("smallinfofontbold", math.max(12, body_sz - 3)),
-            fgcolor = Blitbuffer.COLOR_BLACK,
-            max_width = math.max(s(60), text_w - s(16)),
-        }
-        local pill = FrameContainer:new{
-            padding_left = s(7),
-            padding_right = s(7),
-            padding_top = s(2),
-            padding_bottom = s(2),
-            margin = 0,
-            bordersize = s(1),
-            color = Blitbuffer.COLOR_DARK_GRAY,
-            background = Blitbuffer.COLOR_GRAY_E,
-            pill_txt,
-        }
-        inner_col[#inner_col + 1] = VerticalSpan:new{ width = s(4) }
-        inner_col[#inner_col + 1] = pill
-    end
 
     local content_block = inner_col
     if has_replies then
@@ -466,13 +446,20 @@ function CommentView:onSwipe(_, ges)
         self:dismiss()
         return true
     end
-    if ges.direction == "west" and self.page < #self._pages then
-        self.page = self.page + 1
-        self:redraw()
+    if ges.direction == "west" then
+        if self.page < #self._pages then
+            self.page = self.page + 1
+            self:redraw()
+        end
         return true
-    elseif ges.direction == "east" and self.page > 1 then
-        self.page = self.page - 1
-        self:redraw()
+    elseif ges.direction == "east" then
+        if self.page > 1 then
+            self.page = self.page - 1
+            self:redraw()
+        else
+            -- No previous page -> return to parent comment view (if replies) or reading page.
+            self:dismiss()
+        end
         return true
     end
     return true
