@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.6.0
+// @version      0.6.1
 // @description  单页请求复用评论引擎（原模拟点击模式已禁用保留代码）：最低 0.1s 间隔 + 条数改写，支持一级评论分页、子评论按需获取与预缓存（仅抓一级+子评首批），右下角实时进度条，遇验证码仅上报。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
@@ -1436,24 +1436,36 @@
     } finally { clearTimeout(timeout); }
   }
 
+  function getCommentListItems() {
+    const out = [];
+    const seen = new Set();
+    for (const a of document.querySelectorAll('li a[href*="my.qidian.com/user/"]')) {
+      const li = a.closest('li');
+      if (li && !seen.has(li)) {
+        seen.add(li);
+        out.push(li);
+      }
+    }
+    return out;
+  }
+
   function findReplyTrigger(targetRootId) {
-    const drawerRoots = Array.from(document.querySelectorAll('[class*="drawer"], [class*="comment"], [class*="review"]'))
-      .filter((el) => el.querySelectorAll && el.getBoundingClientRect && el.getBoundingClientRect().height > 120);
-    const scope = drawerRoots.length ? drawerRoots : [document.body];
-    const targetRe = /(\d+\s*条回复|查看.*回复|展开.*回复|回复\s*\(\s*\d+\s*\))/;
+    const items = getCommentListItems();
+    const targetRe = /(\d+\s*条回复|查看.*回复|展开.*回复|全部.*回复|共\s*\d+\s*条|更多回复|回复\s*\(\s*\d+\s*\))/;
+    const scope = items.length ? items : [document.body];
     let firstAny = null;
     for (const root of scope) {
       if (!root) continue;
-      const nodes = root.querySelectorAll('a, button, span, div');
+      const nodes = root.querySelectorAll('a, button, span, div, p');
       for (const el of nodes) {
-        if (el.children && el.children.length > 3) continue;
-        const txt = (el.textContent || '').trim();
-        if (!txt || txt.length > 24) continue;
+        if (el.children && el.children.length > 4) continue;
+        const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!txt || txt.length > 32) continue;
         if (!targetRe.test(txt)) continue;
         const r = el.getBoundingClientRect();
-        if (r.width < 12 || r.height < 8) continue;
+        if (r.width < 10 || r.height < 8) continue;
         if (targetRootId) {
-          const card = el.closest('[data-review-id], [data-id], li, [class*="item"], [class*="review"]');
+          const card = el.closest('[data-review-id], [data-id], li');
           const cardId = card && (card.getAttribute('data-review-id') || card.getAttribute('data-id') || '');
           if (cardId && String(cardId) === String(targetRootId)) return el;
         }
@@ -1463,26 +1475,47 @@
     return firstAny;
   }
 
+  function sampleDrawerDiag() {
+    const items = getCommentListItems();
+    const samples = items.slice(0, 3).map((li) => {
+      const btns = Array.from(li.querySelectorAll('button, a, span, div'))
+        .filter((e) => e.children.length <= 2)
+        .map((e) => (e.textContent || '').replace(/\s+/g, ' ').trim())
+        .filter((t) => t && t.length <= 28)
+        .slice(0, 10);
+      return `[${btns.join('|')}]`;
+    });
+    return `li=${items.length} sample=${samples.join(' ; ').slice(0, 320)}`;
+  }
+
   async function seedReplyTemplate(seg, targetRootId) {
     if (replyTemplate && replyTemplate.chapter === location.pathname) return true;
     const chapter = location.pathname;
-    // Open the segment drawer so at least one reply button renders in DOM
+    // Open the segment drawer cleanly (avoid toggling an already-open drawer closed!).
     if (seg >= 0) {
-      const bubble = findCommentBubble(seg);
-      if (bubble) {
-        triggerClick(bubble);
-        await sleep(350);
+      if (getCommentListItems().length > 0 && !findReplyTrigger(targetRootId)) {
+        dismissOverlays();
+        await sleep(250);
+      }
+      if (getCommentListItems().length === 0) {
+        const bubble = findCommentBubble(seg);
+        if (bubble) {
+          triggerClick(bubble);
+          await waitFor(() => getCommentListItems().length > 0, 3500);
+          await sleep(180);
+        }
       }
     }
     const trigger = await waitFor(() => findReplyTrigger(targetRootId), 2600);
     if (!trigger || location.pathname !== chapter) {
       replySeedFailedUrl = captured.url;
-      alog('warn', 'reply_seed_miss', `seg=${seg} target=${targetRootId || '-'}`);
+      alog('warn', 'reply_seed_miss', `seg=${seg} target=${targetRootId || '-'} ${sampleDrawerDiag()}`, true);
       return false;
     }
     pendingReplyProbe = { chapter, targetRootId };
     try {
       const w = waitReply('*', 5000, 1);
+      alog('info', 'reply_seed_click', `seg=${seg} tag=${trigger.tagName} txt="${(trigger.textContent || '').trim().slice(0, 24)}"`);
       triggerClick(trigger);
       const res = await w;
       if (res && res.ok && replyTemplate && replyTemplate.chapter === chapter) {
@@ -1490,7 +1523,7 @@
         return true;
       }
       replySeedFailedUrl = captured.url;
-      alog('warn', 'reply_seed_timeout', `seg=${seg} reason=${res ? res.reason : 'none'}`);
+      alog('warn', 'reply_seed_timeout', `seg=${seg} reason=${res ? res.reason : 'none'} txt="${(trigger.textContent || '').trim().slice(0, 24)}"`, true);
       return false;
     } finally {
       pendingReplyProbe = null;
@@ -2108,7 +2141,7 @@
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', `v0.6.0 mode=${cfg.commentMode} simDisabled=${SIMULATE_MODE_DISABLED} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
+  alog('info', 'boot', `v0.6.1 mode=${cfg.commentMode} simDisabled=${SIMULATE_MODE_DISABLED} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }
