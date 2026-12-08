@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.4.5
+// @version      0.4.6
 // @description  多标签页并行工作模式：短轮询彻底消除多页单连接队头阻塞、事件驱动极速抓评、翻章静默预热、多页共享协同空闲预抓（高评优先/从前到后与速率可调，严格让路真实请求），遇验证码仅上报。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
@@ -90,6 +90,14 @@
     alert(`空闲预抓顺序已切换为：${next === 'seg_asc' ? '从前到后（按段落顺序）' : '高评优先（评论数从高到低）'}`);
   });
   GM_registerMenuCommand('打开插件设置面板', () => showSettingsModal());
+  GM_registerMenuCommand('设置预缓存评论每页条数', () => {
+    const value = prompt('预缓存首批评论条数（1～100，0 使用网页原值作为对照）', GM_getValue('prefetch_page_size', 50));
+    if (value === null) return;
+    const size = Number(value);
+    if (!value.trim() || !Number.isInteger(size) || size < 0 || size > 100) return alert('请输入 0～100 的整数');
+    GM_setValue('prefetch_page_size', size);
+    alog('info', 'size_probe_config', 'prefetch_page_size=' + (size || 'original'), true);
+  });
   function openWorkerTab() {
     if (typeof GM_openInTab === 'function') {
       GM_openInTab('https://www.qidian.com/', { active: false, insert: true });
@@ -99,7 +107,7 @@
   }
   GM_registerMenuCommand('新建并行工作标签页 (+1)', openWorkerTab);
 
-  // ---- capture the page's own XHR/fetch responses (read-only) + event-driven waiters
+  // ---- capture the page's own XHR/fetch responses + event-driven waiters
   const norm = (u) => { const a = new URL(u, location.href); return a.host + a.pathname.replace(/\/+$/, ''); };
   const captured = { url: norm(location.href), booklist: null, reviewsummary: null, reviewlists: new Map() };
   const segWaiters = new Map(); // seg -> [resolveFn, ...]
@@ -455,6 +463,65 @@
 
   const clickTimes = new Map(); // seg -> last click timestamp for exact XHR latency measurement
 
+  let probeSequence = 0;
+  let pendingSizeProbe = null;
+  async function prefetchClick(el, seg, source, timeout) {
+    const probe = { id: ++probeSequence, seg, source, chapter: location.pathname, size: GM_getValue('prefetch_page_size', 50), matched: false };
+    pendingSizeProbe = probe;
+    try {
+      const waiting = waitSeg(seg, timeout);
+      triggerClick(el);
+      const result = await waiting;
+      if (!probe.matched || !result.ok) {
+        alog('warn', 'size_probe_wait', `source=${source} seg=${seg} matched=${probe.matched} result=${result.reason || 'captured'}`);
+      }
+      return result;
+    } finally {
+      if (pendingSizeProbe === probe) pendingSizeProbe = null;
+    }
+  }
+
+  function prepareSizeProbe(rawUrl, method, layer) {
+    const probe = pendingSizeProbe;
+    if (!probe || probe.matched || probe.chapter !== location.pathname || !rawUrl.includes('/chapterreview/reviewlist')) return null;
+    const url = new URL(rawUrl, document.baseURI);
+    const params = url.searchParams;
+    if (!/(^|\.)qidian\.com$/i.test(url.hostname) || !/\/chapterreview\/reviewlist\/?$/.test(url.pathname)
+        || params.get('segmentId') !== String(probe.seg) || (params.get('page') || '1') !== '1') return null;
+    if (String(method).toUpperCase() !== 'GET') {
+      alog('info', 'size_probe_skip', `seg=${probe.seg} method=${method} layer=${layer}`);
+      return null;
+    }
+    const key = ['pageSize', 'page_size', 'pagesize', 'limit'].find(k => params.has(k)) || 'pageSize';
+    const old = params.get(key);
+    const details = `id=${probe.id} source=${probe.source} seg=${probe.seg} layer=${layer} page=1 key=${key} original=${old ?? 'absent'} requested=${probe.size || 'original'}`;
+    probe.matched = true;
+    alog('info', 'size_probe_request', details);
+    // Preserve the original encoding of every unrelated query field.
+    if (probe.size && old !== String(probe.size)) {
+      const fields = url.search.slice(1).split('&').filter(Boolean);
+      if (old === null) fields.push(key + '=' + probe.size);
+      else {
+        for (let i = 0; i < fields.length; i++) {
+          if (new URLSearchParams(fields[i]).has(key)) fields[i] = key + '=' + probe.size;
+        }
+      }
+      url.search = fields.join('&');
+      return { url: url.href, details };
+    }
+    return { url: rawUrl, details };
+  }
+
+  function logSizeResponse(probe, status, body) {
+    if (!probe) return;
+    let json;
+    try { json = JSON.parse(body); } catch (e) { /* network or non-JSON response */ }
+    const data = json && json.data;
+    const rows = data && Array.isArray(data.list) ? data.list : null;
+    const unique = rows && new Set(rows.map(c => c && c.reviewId).filter(id => id != null).map(String)).size;
+    alog('info', 'size_probe_response', `${probe.details} status=${status} code=${json?.code ?? '?'} rows=${rows?.length ?? '?'} unique=${unique ?? '?'} total=${data?.total ?? '?'} isEnd=${data?.isEnd ?? '?'}`);
+  }
+
   function record(url, text, httpStatus = 200, layer = 'unknown') {
     resetCapturedIfNavigated();
     try {
@@ -530,14 +597,18 @@
       const u = getUrl();
       if (u.includes('chapterreview') || u.includes('booklist')) {
         hookStats.matched++;
-        record(u, readXhrText(xhr), xhr.status || 200, srcLayer);
+        const body = readXhrText(xhr);
+        logSizeResponse(xhr._qdkProbe, xhr.status, body);
+        record(u, body, xhr.status || 200, srcLayer);
       }
     });
     xhr.addEventListener('abort', () => {
+      logSizeResponse(xhr._qdkProbe, 0, '');
       const u = getUrl();
       if (u.includes('/chapterreview/reviewlist')) record(u, '', 0, srcLayer + ':abort');
     });
     xhr.addEventListener('error', () => {
+      logSizeResponse(xhr._qdkProbe, 0, '');
       const u = getUrl();
       if (u.includes('/chapterreview/reviewlist')) record(u, '', 599, srcLayer + ':err');
     });
@@ -562,11 +633,14 @@
       try {
         const curOpen = proto.open;
         if (typeof curOpen === 'function' && !curOpen._qdkHooked) {
-          const wrappedOpen = function (method, url) {
+          const wrappedOpen = function (method, url, ...rest) {
             hookStats.xhrOpen++;
-            this._qdkUrl = String(url || '');
+            const probe = prepareSizeProbe(String(url), method, 'xhr');
+            this._qdkUrl = probe ? probe.url : String(url);
             attachXhrListeners(this, this._qdkUrl, 'xhr_open');
-            return curOpen.apply(this, arguments);
+            const result = curOpen.call(this, method, probe ? probe.url : url, ...rest);
+            this._qdkProbe = probe;
+            return result;
           };
           wrappedOpen._qdkHooked = true;
           proto.open = wrappedOpen;
@@ -608,19 +682,28 @@
   // Layer 2: fetch wrapper
   const origFetch = W.fetch;
   if (origFetch) {
-    W.fetch = function (input) {
+    W.fetch = function (input, init) {
       hookStats.fetch++;
-      const url = typeof input === 'string' ? input : (input && input.url) || '';
-      return origFetch.apply(this, arguments).then((resp) => {
+      const url = typeof input === 'string' ? input : (input && (input.url || input.href)) || '';
+      const probe = prepareSizeProbe(url, init?.method || input?.method || 'GET', 'fetch');
+      let target = input;
+      if (probe && probe.url !== url) {
+        target = input?.url ? new W.Request(probe.url, input) : probe.url;
+      }
+      return origFetch.call(this, target, init).then((resp) => {
         try {
           const u = (resp && resp.url) || url;
           if (u.includes('chapterreview') || u.includes('booklist')) {
             hookStats.matched++;
-            resp.clone().text().then((t) => record(u, t, resp.status, 'fetch'));
+            resp.clone().text().then((body) => {
+              logSizeResponse(probe, resp.status, body);
+              record(u, body, resp.status, 'fetch');
+            }).catch(() => logSizeResponse(probe, resp.status, ''));
           }
         } catch (e) { /* noop */ }
         return resp;
       }, (err) => {
+        logSizeResponse(probe, 0, '');
         if (url.includes('/chapterreview/reviewlist')) record(url, '', 0, 'fetch:err');
         throw err;
       });
@@ -1003,9 +1086,7 @@
 
         const tSeg = Date.now();
         clickTimes.set(seg, tSeg);
-        const p = waitSeg(seg, 6500);
-        triggerClick(el);
-        let res = await p;
+        let res = await prefetchClick(el, seg, 'batch', 6500);
 
         // If aborted/timed out once (e.g. Qidian overlay/UI state), dismiss & retry gently once
         if ((!res || !res.ok) && (!res || !String(res.reason || '').startsWith('api_'))) {
@@ -1013,9 +1094,7 @@
           dismissOverlays();
           await sleep(300);
           clickTimes.set(seg, Date.now());
-          const p2 = waitSeg(seg, 6500);
-          triggerClick(el);
-          res = await p2;
+          res = await prefetchClick(el, seg, 'batch_retry', 6500);
         }
 
         if (res && res.ok && res.json) {
@@ -1180,9 +1259,7 @@
         }
         setBadge(`在线 · 共享预缓 ${doneCnt}/${total} (#${next.seg}:${next.cnt}评)`);
         clickTimes.set(next.seg, t0);
-        const p = waitSeg(next.seg, 5500);
-        triggerClick(el);
-        const res = await p;
+        const res = await prefetchClick(el, next.seg, 'idle', 5500);
         if (res && res.ok && res.json) {
           payloadJson = res.json;
         } else {
@@ -1305,6 +1382,7 @@
       const step = job.step;
       alog('info', 'job_recv', `jid=${job.job_id} kind=${step.kind} seg=${step.segment !== undefined ? step.segment : '-'} onTarget=${onTarget(step.url)} navOk=${job.nav_ok} rs=${document.readyState} hidden=${document.hidden} idleInFlight=${idleInFlight}`);
       if (idleInFlight) {
+        pendingSizeProbe = null;
         const tYield = Date.now();
         await waitIdleDone(2000);
         await sleep(150);
@@ -1362,7 +1440,7 @@
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', `v0.4.5 rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
+  alog('info', 'boot', `v0.4.6 rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${GM_getValue('prefetch_page_size', 50) || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }
