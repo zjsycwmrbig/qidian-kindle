@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.4.6
+// @version      0.4.7
 // @description  多标签页并行工作模式：短轮询彻底消除多页单连接队头阻塞、事件驱动极速抓评、翻章静默预热、多页共享协同空闲预抓（高评优先/从前到后与速率可调，严格让路真实请求），遇验证码仅上报。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
@@ -47,6 +47,7 @@
       const v = Number(GM_getValue('idle_interval_ms', 2800));
       return Number.isFinite(v) ? Math.min(30000, Math.max(800, Math.round(v))) : 2800;
     },
+    get replaySegments() { return GM_getValue('experimental_segment_replay', false) === true; },
     get idleOrder() {
       return GM_getValue('idle_order', 'count_desc') === 'seg_asc' ? 'seg_asc' : 'count_desc';
     },
@@ -277,6 +278,13 @@
     swRow.appendChild(swChk);
     ov.appendChild(swRow);
 
+    const replayLabel = document.createElement('label');
+    const replayCheck = document.createElement('input');
+    replayCheck.type = 'checkbox';
+    replayCheck.checked = cfg.replaySegments;
+    replayLabel.append(replayCheck, ' 实验：预缓存时复用同章段评请求');
+    ov.appendChild(replayLabel);
+
     // Idle prefetch order (high-to-low vs front-to-back)
     const ordRow = document.createElement('div');
     ordRow.style.cssText = rowStyle;
@@ -375,6 +383,8 @@
       if (nextBase) GM_setValue('bridge', nextBase);
       GM_setValue('token', tokInp.value || '');
       GM_setValue('idle_prefetch', !!swChk.checked);
+      GM_setValue('experimental_segment_replay', replayCheck.checked);
+      if (!replayCheck.checked) segmentTemplate = null;
       GM_setValue('idle_order', ordSel.value === 'seg_asc' ? 'seg_asc' : 'count_desc');
       const ms = Math.round(sec * 1000);
       GM_setValue('idle_interval_ms', ms);
@@ -396,6 +406,7 @@
   function resetCapturedIfNavigated() {
     const cur = norm(location.href);
     if (captured.url !== cur) {
+      segmentTemplate = null;
       captured.url = cur;
       captured.booklist = null;
       captured.reviewsummary = null;
@@ -463,6 +474,7 @@
 
   const clickTimes = new Map(); // seg -> last click timestamp for exact XHR latency measurement
 
+  let segmentTemplate = null;
   let probeSequence = 0;
   let pendingSizeProbe = null;
   async function prefetchClick(el, seg, source, timeout) {
@@ -507,9 +519,12 @@
         }
       }
       url.search = fields.join('&');
-      return { url: url.href, details };
     }
-    return { url: rawUrl, details };
+    const effectiveUrl = probe.size && old !== String(probe.size) ? url.href : rawUrl;
+    const candidate = cfg.replaySegments && probe.seg >= 0 && url.protocol === 'https:' &&
+      params.getAll('segmentId').length === 1 && /[?&]segmentId=\d+(?:&|$)/.test(url.search)
+      ? { chapter: probe.chapter, seg: probe.seg, url: url.href, size: probe.size, headers: new Headers() } : null;
+    return { url: effectiveUrl, details, candidate };
   }
 
   function logSizeResponse(probe, status, body) {
@@ -518,6 +533,12 @@
     try { json = JSON.parse(body); } catch (e) { /* network or non-JSON response */ }
     const data = json && json.data;
     const rows = data && Array.isArray(data.list) ? data.list : null;
+    if (probe.candidate && cfg.replaySegments && probe.candidate.chapter === location.pathname &&
+        status === 200 && json?.code === 0 && rows?.length && rows.every(c => c?.reviewId != null)) {
+      segmentTemplate = probe.candidate;
+      segmentTemplate.ids = new Set(rows.map(c => String(c.reviewId)));
+      alog('info', 'segment_template', 'seg=' + segmentTemplate.seg);
+    }
     const unique = rows && new Set(rows.map(c => c && c.reviewId).filter(id => id != null).map(String)).size;
     alog('info', 'size_probe_response', `${probe.details} status=${status} code=${json?.code ?? '?'} rows=${rows?.length ?? '?'} unique=${unique ?? '?'} total=${data?.total ?? '?'} isEnd=${data?.isEnd ?? '?'}`);
   }
@@ -598,6 +619,7 @@
       if (u.includes('chapterreview') || u.includes('booklist')) {
         hookStats.matched++;
         const body = readXhrText(xhr);
+        if (xhr._qdkProbe?.candidate) xhr._qdkProbe.candidate.credentials = xhr.withCredentials ? 'include' : 'same-origin';
         logSizeResponse(xhr._qdkProbe, xhr.status, body);
         record(u, body, xhr.status || 200, srcLayer);
       }
@@ -651,6 +673,16 @@
         }
       } catch (e) { /* noop */ }
       try {
+        const setHeader = proto.setRequestHeader;
+        if (setHeader && !setHeader._qdkHooked) {
+          const wrappedHeader = function (key, value) {
+            const result = setHeader.call(this, key, value);
+            this._qdkProbe?.candidate?.headers.append(key, value);
+            return result;
+          };
+          wrappedHeader._qdkHooked = true;
+          proto.setRequestHeader = wrappedHeader;
+        }
         const curSend = proto.send;
         if (typeof curSend === 'function' && !curSend._qdkHooked) {
           const wrappedSend = function () {
@@ -681,11 +713,17 @@
 
   // Layer 2: fetch wrapper
   const origFetch = W.fetch;
+  // Read experimental responses before the generic Response hooks can publish them to the cache.
+  const readResponseText = W.Response?.prototype.text;
   if (origFetch) {
     W.fetch = function (input, init) {
       hookStats.fetch++;
       const url = typeof input === 'string' ? input : (input && (input.url || input.href)) || '';
       const probe = prepareSizeProbe(url, init?.method || input?.method || 'GET', 'fetch');
+      if (probe?.candidate) {
+        probe.candidate.headers = new Headers(init?.headers ?? input?.headers);
+        probe.candidate.credentials = init?.credentials ?? input?.credentials ?? 'same-origin';
+      }
       let target = input;
       if (probe && probe.url !== url) {
         target = input?.url ? new W.Request(probe.url, input) : probe.url;
@@ -1050,11 +1088,44 @@
     return cached();
   }
 
+  async function replaySegment(seg, source) {
+    const template = segmentTemplate;
+    if (!cfg.replaySegments || !origFetch || !readResponseText || !template || template.chapter !== location.pathname ||
+        seg < 0 || seg === template.seg || template.size !== GM_getValue('prefetch_page_size', 50)) return null;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5500);
+    try {
+      const url = new URL(template.url);
+      url.search = url.search.replace(/([?&]segmentId=)\d+(?=&|$)/, (_, prefix) => prefix + seg);
+      alog('info', 'segment_replay_request', 'source=' + source + ' from=' + template.seg + ' to=' + seg + ' pageSize=' + (template.size || 'original'));
+      const response = await origFetch.call(W, url.href, {
+        headers: template.headers, credentials: template.credentials, signal: controller.signal, redirect: 'error', cache: 'no-store',
+      });
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      const json = JSON.parse(await readResponseText.call(response));
+      const rows = json?.data?.list;
+      if (json?.code !== 0 || !Array.isArray(rows) || !rows.length) throw new Error('invalid list or code=' + json?.code);
+      if (rows.some(c => c?.reviewId == null || template.ids.has(String(c.reviewId)) ||
+          (c.segmentId != null && Number(c.segmentId) !== seg))) throw new Error('segment mismatch');
+      if (template.chapter !== location.pathname || !cfg.replaySegments || hasCaptcha()) return null;
+      const pages = captured.reviewlists.get(seg) || [];
+      pages[0] = json;
+      captured.reviewlists.set(seg, pages);
+      alog('info', 'segment_replay_ok', 'source=' + source + ' from=' + template.seg + ' to=' + seg + ' rows=' + rows.length + ' total=' + (json.data.total ?? '?') + ' isEnd=' + (json.data.isEnd ?? '?'));
+      return { ok: true, json };
+    } catch (err) {
+      if (segmentTemplate === template) segmentTemplate = null;
+      alog('warn', 'segment_replay_fallback', 'source=' + source + ' seg=' + seg + ' reason=' + err.message);
+      return null;
+    } finally { clearTimeout(timeout); }
+  }
+
   // Smooth paced sequential capture: 1 segment at a time with lightweight CSS (no animations/avatars),
   // yielding an animation frame + short cooldown so the browser never stalls, aborts XHRs, or crashes.
   async function captureSegmentsFast(segs, jobId) {
     const out = {};
     if (!segs || segs.length === 0) return out;
+    const batchChapter = location.pathname;
     const tBatch = Date.now();
     setBatchLiteMode(true);
     let consecutiveFail = 0;
@@ -1077,24 +1148,29 @@
           continue;
         }
 
-        const el = findCommentBubble(seg);
-        if (!el) {
-          missBubbles++;
-          alog('warn', 'batch_bubble_miss', `seg=${seg} idx=${i + 1}/${segs.length}`);
-          continue;
-        }
-
         const tSeg = Date.now();
-        clickTimes.set(seg, tSeg);
-        let res = await prefetchClick(el, seg, 'batch', 6500);
+        let res = await replaySegment(seg, 'batch');
+        if (location.pathname !== batchChapter) throw new Error('批量缓存期间章节已切换');
+        if (!res) {
+          if (hasCaptcha()) break;
+          const el = findCommentBubble(seg);
+          if (!el) {
+            missBubbles++;
+            alog('warn', 'batch_bubble_miss', `seg=${seg} idx=${i + 1}/${segs.length}`);
+            continue;
+          }
 
-        // If aborted/timed out once (e.g. Qidian overlay/UI state), dismiss & retry gently once
-        if ((!res || !res.ok) && (!res || !String(res.reason || '').startsWith('api_'))) {
-          alog('warn', 'batch_seg_retry', `seg=${seg} ms=${Date.now() - tSeg} reason=${res ? res.reason : 'none'} ${drawerDiag()}`);
-          dismissOverlays();
-          await sleep(300);
-          clickTimes.set(seg, Date.now());
-          res = await prefetchClick(el, seg, 'batch_retry', 6500);
+          clickTimes.set(seg, tSeg);
+          res = await prefetchClick(el, seg, 'batch', 6500);
+
+          // If aborted/timed out once (e.g. Qidian overlay/UI state), dismiss & retry gently once
+          if ((!res || !res.ok) && (!res || !String(res.reason || '').startsWith('api_'))) {
+            alog('warn', 'batch_seg_retry', `seg=${seg} ms=${Date.now() - tSeg} reason=${res ? res.reason : 'none'} ${drawerDiag()}`);
+            dismissOverlays();
+            await sleep(300);
+            clickTimes.set(seg, Date.now());
+            res = await prefetchClick(el, seg, 'batch_retry', 6500);
+          }
         }
 
         if (res && res.ok && res.json) {
@@ -1179,6 +1255,7 @@
     resetCapturedIfNavigated();
     if (!cfg.idlePrefetch || !bridgeConnected || busy || idleInFlight) return;
     if (hasCaptcha()) return;
+    const idleChapter = location.pathname;
     const ids = currentChapterIds();
     if (!ids || !captured.reviewsummary) return;
     if (idleDoneForUrl === captured.url || idleFailStreak >= 3) return;
@@ -1219,7 +1296,7 @@
         allCached = chosenSeg === null;
       }
 
-      if (busy || !cfg.idlePrefetch || hasCaptcha()) {
+      if (location.pathname !== idleChapter || busy || !cfg.idlePrefetch || hasCaptcha()) {
         shouldReschedule = false;
         return;
       }
@@ -1247,6 +1324,11 @@
       if (localList && localList[0]) {
         payloadJson = localList[0];
       } else {
+        const replay = await replaySegment(next.seg, 'idle');
+        payloadJson = replay?.json;
+      }
+      if (location.pathname !== idleChapter) return;
+      if (!payloadJson) {
         const el = findCommentBubble(next.seg);
         if (!el) {
           idleTried.add(next.seg);
@@ -1440,7 +1522,7 @@
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', `v0.4.6 rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${GM_getValue('prefetch_page_size', 50) || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
+  alog('info', 'boot', `v0.4.7 rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${GM_getValue('prefetch_page_size', 50) || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }
