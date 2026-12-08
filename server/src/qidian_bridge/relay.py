@@ -67,6 +67,7 @@ class Relay:
         self._prefetch_claims: dict[tuple[str, str, int], tuple[str, float]] = {}  # (bid,cid,seg)->(wid,exp)
         self._cached_cm_keys: set[tuple[str, str, int]] = set()
         self._scanned_cm_chapters: set[tuple[str, str]] = set()
+        self._replay_leader: tuple[str, float] | None = None  # (worker_id, expire_ts)
         self._load_batch_state()
 
     # ------------------------------------------------------------ status
@@ -289,11 +290,37 @@ class Relay:
                     if mid.lstrip("-").isdigit():
                         self._cached_cm_keys.add((bid, cid, int(mid)))
 
+    def _check_replay_leader(self, wid: str) -> tuple[bool, str]:
+        """Enforce single-tab exclusivity in replay mode with automatic 6s failover."""
+        now = time.time()
+        if self._replay_leader is None or now >= self._replay_leader[1] or self._replay_leader[0] == wid:
+            self._replay_leader = (wid, now + 6.0)
+            return True, wid
+        return False, self._replay_leader[0]
+
+    def release_replay_leader(self, worker_id: str | None) -> bool:
+        wid = (worker_id or "default").strip() or "default"
+        if self._replay_leader and self._replay_leader[0] == wid:
+            self._replay_leader = None
+            return True
+        return False
+
     def claim_prefetch_segment(
-        self, worker_id: str | None, book_id: str, chapter_id: str, candidates: list[int]
+        self, worker_id: str | None, book_id: str, chapter_id: str, candidates: list[int], mode: str = "simulate"
     ) -> dict[str, Any]:
         self._check_id(book_id, chapter_id)
         wid = self._touch_worker(worker_id)
+        if mode == "replay":
+            is_leader, leader_wid = self._check_replay_leader(wid)
+            if not is_leader:
+                return {
+                    "segment": None,
+                    "cached_count": 0,
+                    "total": len(candidates),
+                    "all_cached": False,
+                    "standby": True,
+                    "leader": leader_wid,
+                }
         bid, cid = str(book_id), str(chapter_id)
         now = time.time()
         # Prune expired claims
@@ -381,8 +408,17 @@ class Relay:
             return leased
         return None
 
-    async def agent_job(self, wait_s: float = 0.0, worker_id: str | None = None, cur_url: str | None = None) -> dict[str, Any]:
+    async def agent_job(
+        self, wait_s: float = 0.0, worker_id: str | None = None, cur_url: str | None = None, mode: str = "simulate"
+    ) -> dict[str, Any]:
         wid = self._touch_worker(worker_id)
+        if mode == "replay":
+            is_leader, leader_wid = self._check_replay_leader(wid)
+            if not is_leader:
+                return {"idle": True, "standby": True, "leader": leader_wid}
+        elif self._replay_leader and self._replay_leader[0] == wid:
+            # Worker switched away from replay mode -> release exclusive lock immediately
+            self._replay_leader = None
         picked = self._pick_job_for(wid, cur_url=cur_url)
         if not picked and self._reading_target and cur_url and not self._batch_captcha:
             if self._norm_url(cur_url) != self._norm_url(self._reading_target["url"]):

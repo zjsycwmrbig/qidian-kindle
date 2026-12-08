@@ -84,6 +84,11 @@ class PrefetchClaimReq(BaseModel):
     book_id: str
     chapter_id: str
     candidates: list[int]
+    mode: str = "simulate"
+
+
+class ReleaseLeaderReq(BaseModel):
+    worker_id: str | None = None
 
 
 def create_app(settings: Settings | None = None, relay: Relay | None = None) -> FastAPI:
@@ -219,12 +224,16 @@ def create_app(settings: Settings | None = None, relay: Relay | None = None) -> 
 
     # ---- userscript-facing (multi-tab worker pool)
     @app.get("/agent/job")
-    async def agent_job(wait: float = 0.0, worker_id: str | None = None, url: str | None = None):
-        return await rl.agent_job(wait, worker_id=worker_id, cur_url=url)
+    async def agent_job(wait: float = 0.0, worker_id: str | None = None, url: str | None = None, mode: str = "simulate"):
+        return await rl.agent_job(wait, worker_id=worker_id, cur_url=url, mode=mode)
+
+    @app.post("/agent/release_leader")
+    async def agent_release_leader(r: ReleaseLeaderReq):
+        return {"ok": True, "released": rl.release_replay_leader(r.worker_id)}
 
     @app.post("/agent/prefetch_claim")
     async def agent_prefetch_claim(r: PrefetchClaimReq):
-        return rl.claim_prefetch_segment(r.worker_id, r.book_id, r.chapter_id, r.candidates)
+        return rl.claim_prefetch_segment(r.worker_id, r.book_id, r.chapter_id, r.candidates, mode=r.mode)
 
     @app.post("/agent/prefetch_comment")
     async def agent_prefetch_comment(r: PrefetchCommentReq):

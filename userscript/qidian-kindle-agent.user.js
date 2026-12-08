@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.4.7
-// @description  多标签页并行工作模式：短轮询彻底消除多页单连接队头阻塞、事件驱动极速抓评、翻章静默预热、多页共享协同空闲预抓（高评优先/从前到后与速率可调，严格让路真实请求），遇验证码仅上报。
+// @version      0.5.0
+// @description  双模式评论抓取引擎：支持【模拟点击（多页并行）】与【请求复用（单页高速，最低 0.1s + 条数改写）】自由切换；短轮询无阻塞、翻章静默预热、右下角实时进度条、严格让路真实请求，遇验证码仅上报。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
 // @supportURL   https://github.com/zjsycwmrbig/qidian-kindle/issues
@@ -42,16 +42,45 @@
   const cfg = {
     get base() { return GM_getValue('bridge', 'http://127.0.0.1:8765'); },
     get token() { return GM_getValue('token', ''); },
+    get commentMode() {
+      const saved = GM_getValue('comment_fetch_mode', '');
+      if (saved === 'replay' || saved === 'simulate') return saved;
+      // Migrate legacy experimental toggle seamlessly
+      return GM_getValue('experimental_segment_replay', false) === true ? 'replay' : 'simulate';
+    },
+    get replaySegments() { return this.commentMode === 'replay'; },
+    get modeTag() { return this.replaySegments ? '[复用]' : '[模拟]'; },
     get idlePrefetch() { return GM_getValue('idle_prefetch', true) !== false; },
-    get idleIntervalMs() {
+    get simulateIntervalMs() {
       const v = Number(GM_getValue('idle_interval_ms', 2800));
       return Number.isFinite(v) ? Math.min(30000, Math.max(800, Math.round(v))) : 2800;
     },
-    get replaySegments() { return GM_getValue('experimental_segment_replay', false) === true; },
+    get replayIntervalMs() {
+      const v = Number(GM_getValue('replay_interval_ms', 300));
+      return Number.isFinite(v) ? Math.min(30000, Math.max(100, Math.round(v))) : 300;
+    },
+    get idleIntervalMs() {
+      return this.replaySegments ? this.replayIntervalMs : this.simulateIntervalMs;
+    },
+    get prefetchPageSize() {
+      const v = Number(GM_getValue('prefetch_page_size', 50));
+      return Number.isInteger(v) && v >= 0 && v <= 100 ? v : 50;
+    },
     get idleOrder() {
       return GM_getValue('idle_order', 'count_desc') === 'seg_asc' ? 'seg_asc' : 'count_desc';
     },
   };
+  function setCommentMode(mode) {
+    const next = mode === 'replay' ? 'replay' : 'simulate';
+    GM_setValue('comment_fetch_mode', next);
+    GM_setValue('experimental_segment_replay', next === 'replay');
+    if (next !== 'replay') {
+      segmentTemplate = null;
+      releaseReplayLeader();
+    }
+    isStandby = false;
+    ensureBadgeMounted();
+  }
   GM_registerMenuCommand('设置桥接地址', () => {
     const v = prompt('桥接服务地址(Mac 局域网 IP:端口)', cfg.base);
     if (v) GM_setValue('bridge', v.replace(/\/+$/, ''));
@@ -60,29 +89,46 @@
     const v = prompt('Token(与服务端 QD_AGENT_TOKEN/QD_TOKEN 一致,没有则留空)', cfg.token);
     if (v !== null) GM_setValue('token', v);
   });
+  GM_registerMenuCommand('切换评论获取模式 (模拟点击/请求复用)', () => {
+    const next = cfg.replaySegments ? 'simulate' : 'replay';
+    setCommentMode(next);
+    alog('info', 'mode_switch', `mode=${next} interval=${cfg.idleIntervalMs}ms pageSize=${cfg.prefetchPageSize}`, true);
+    if (cfg.idlePrefetch && !busy && bridgeConnected) scheduleIdlePrefetch(cfg.idleIntervalMs);
+    if (!busy && bridgeConnected) setBadge(`${cfg.modeTag} 在线 · 空闲 (${(cfg.idleIntervalMs / 1000).toFixed(1)}s)`);
+    alert(next === 'replay'
+      ? `已切换为【请求复用】模式（仅允许单页面运行，当前间隔 ${(cfg.replayIntervalMs / 1000).toFixed(1)}s，单次条数 ${cfg.prefetchPageSize || '原值'}）`
+      : `已切换为【模拟点击】模式（支持多页并行，当前间隔 ${(cfg.simulateIntervalMs / 1000).toFixed(1)}s）`);
+  });
   GM_registerMenuCommand('切换空闲自动预抓评论 (开/关)', () => {
     const next = !cfg.idlePrefetch;
     GM_setValue('idle_prefetch', next);
-    alog('info', 'idle_toggle', `enabled=${next} interval=${cfg.idleIntervalMs}ms`, true);
+    alog('info', 'idle_toggle', `mode=${cfg.commentMode} enabled=${next} interval=${cfg.idleIntervalMs}ms`, true);
     if (!next && idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
-    if (next && !busy && bridgeConnected) scheduleIdlePrefetch(cfg.idleIntervalMs);
-    if (!busy && bridgeConnected) setBadge(next ? `在线 · 空闲 (${(cfg.idleIntervalMs / 1000).toFixed(1)}s)` : '在线 · 空闲 (预抓关)');
-    alert(`空闲自动预抓评论已${next ? '开启' : '关闭'}（当前间隔 ${(cfg.idleIntervalMs / 1000).toFixed(1)} 秒）`);
+    if (next && !busy && bridgeConnected && !isStandby) scheduleIdlePrefetch(cfg.idleIntervalMs);
+    if (!busy && bridgeConnected && !isStandby) setBadge(next ? `${cfg.modeTag} 在线 · 空闲 (${(cfg.idleIntervalMs / 1000).toFixed(1)}s)` : `${cfg.modeTag} 在线 · 空闲 (预抓关)`);
+    alert(`空闲自动预抓评论已${next ? '开启' : '关闭'}（${cfg.modeTag} 当前间隔 ${(cfg.idleIntervalMs / 1000).toFixed(1)} 秒）`);
   });
   GM_registerMenuCommand('设置空闲预抓间隔 (秒)', () => {
+    const isReplay = cfg.replaySegments;
+    const minSec = isReplay ? 0.1 : 0.8;
     const curSec = (cfg.idleIntervalMs / 1000).toFixed(1);
-    const v = prompt('空闲自动预抓评论的间隔时间（秒，建议 1.5 ~ 10，范围 0.8 ~ 30）', curSec);
+    const v = prompt(
+      isReplay
+        ? `【请求复用】间隔时间（秒，范围 ${minSec} ~ 30，建议 0.1 ~ 2.0）`
+        : `【模拟点击】空闲预抓间隔（秒，范围 ${minSec} ~ 30，建议 1.5 ~ 10）`,
+      curSec
+    );
     if (v === null) return;
     const sec = parseFloat(v);
-    if (!Number.isFinite(sec) || sec < 0.8 || sec > 30) {
-      alert('请输入 0.8 ~ 30 之间的数字（秒）');
+    if (!Number.isFinite(sec) || sec < minSec || sec > 30) {
+      alert(`请输入 ${minSec} ~ 30 之间的数字（秒）`);
       return;
     }
     const ms = Math.round(sec * 1000);
-    GM_setValue('idle_interval_ms', ms);
-    alog('info', 'idle_rate', `interval=${ms}ms enabled=${cfg.idlePrefetch}`, true);
-    if (cfg.idlePrefetch && !busy && bridgeConnected) scheduleIdlePrefetch(ms);
-    alert(`空闲预抓间隔已更新为 ${(ms / 1000).toFixed(1)} 秒`);
+    GM_setValue(isReplay ? 'replay_interval_ms' : 'idle_interval_ms', ms);
+    alog('info', 'idle_rate', `mode=${cfg.commentMode} interval=${ms}ms enabled=${cfg.idlePrefetch}`, true);
+    if (cfg.idlePrefetch && !busy && bridgeConnected && !isStandby) scheduleIdlePrefetch(ms);
+    alert(`${cfg.modeTag} 预抓间隔已更新为 ${(ms / 1000).toFixed(1)} 秒`);
   });
   GM_registerMenuCommand('切换空闲预抓顺序 (高评优先/从前到后)', () => {
     const next = cfg.idleOrder === 'seg_asc' ? 'count_desc' : 'seg_asc';
@@ -90,16 +136,21 @@
     alog('info', 'idle_order', `order=${next}`, true);
     alert(`空闲预抓顺序已切换为：${next === 'seg_asc' ? '从前到后（按段落顺序）' : '高评优先（评论数从高到低）'}`);
   });
-  GM_registerMenuCommand('打开插件设置面板', () => showSettingsModal());
-  GM_registerMenuCommand('设置预缓存评论每页条数', () => {
-    const value = prompt('预缓存首批评论条数（1～100，0 使用网页原值作为对照）', GM_getValue('prefetch_page_size', 50));
+  GM_registerMenuCommand('设置复用单次评论条数', () => {
+    const value = prompt('【请求复用】模式单次拉取评论条数（1～100，0 表示使用网页原值）', cfg.prefetchPageSize);
     if (value === null) return;
     const size = Number(value);
     if (!value.trim() || !Number.isInteger(size) || size < 0 || size > 100) return alert('请输入 0～100 的整数');
     GM_setValue('prefetch_page_size', size);
+    segmentTemplate = null;
     alog('info', 'size_probe_config', 'prefetch_page_size=' + (size || 'original'), true);
   });
+  GM_registerMenuCommand('打开插件设置面板', () => showSettingsModal());
   function openWorkerTab() {
+    if (cfg.replaySegments) {
+      alert('当前为【请求复用】模式，仅允许单页面运行，不可开启并行工作页。\n如需多标签页并行，请先在「设置」中切换为【模拟点击】模式。');
+      return;
+    }
     if (typeof GM_openInTab === 'function') {
       GM_openInTab('https://www.qidian.com/', { active: false, insert: true });
     } else {
@@ -119,6 +170,18 @@
   let idleInFlight = false;
   let idleTimer = null;
   let idleDoneWaiters = [];
+  let isStandby = false;
+  let lastProgressSnap = null; // { done, total, url }
+
+  function releaseReplayLeader() {
+    try {
+      GM_xmlhttpRequest({
+        method: 'POST', url: cfg.base + '/agent/release_leader', timeout: 2000, nocache: true,
+        headers: { 'Content-Type': 'application/json', 'X-Token': cfg.token, 'Cache-Control': 'no-store' },
+        data: JSON.stringify({ worker_id: WORKER_ID }),
+      });
+    } catch (e) { /* noop */ }
+  }
 
   function waitIdleDone(maxMs = 2000) {
     if (!idleInFlight) return Promise.resolve(true);
@@ -203,8 +266,8 @@
   }
 
   try {
-    window.addEventListener('pagehide', flushLogs);
-    window.addEventListener('beforeunload', flushLogs);
+    window.addEventListener('pagehide', () => { flushLogs(); if (cfg.replaySegments) releaseReplayLeader(); });
+    window.addEventListener('beforeunload', () => { flushLogs(); if (cfg.replaySegments) releaseReplayLeader(); });
   } catch (e) { /* noop */ }
   function showLogViewer() {
     if (!document.body) return;
@@ -265,9 +328,34 @@
     const rowStyle = 'display:flex;flex-direction:column;gap:4px;';
     const inpStyle = 'width:100%;box-sizing:border-box;padding:5px 8px;border:1px solid #555;border-radius:4px;background:#101010;color:#fff;font-size:12px;';
 
+    // Comment fetch mode (formal two-engine selector: simulate vs single-tab replay)
+    const modeRow = document.createElement('div');
+    modeRow.style.cssText = rowStyle;
+    const modeLbl = document.createElement('span');
+    modeLbl.textContent = '评论获取机制';
+    modeLbl.style.color = '#ccc';
+    const modeSel = document.createElement('select');
+    modeSel.style.cssText = inpStyle;
+    for (const [val, label] of [
+      ['simulate', '模拟点击（支持多页并行，0.8s ~ 30s）'],
+      ['replay', '请求复用（仅单页运行，最低 0.1s + 条数改写）'],
+    ]) {
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = label;
+      if (cfg.commentMode === val) opt.selected = true;
+      modeSel.appendChild(opt);
+    }
+    const modeHint = document.createElement('div');
+    modeHint.style.cssText = 'font-size:11px;color:#9ae6b4;';
+    modeRow.appendChild(modeLbl);
+    modeRow.appendChild(modeSel);
+    modeRow.appendChild(modeHint);
+    ov.appendChild(modeRow);
+
     // Idle prefetch switch
     const swRow = document.createElement('label');
-    swRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;cursor:pointer;padding:4px 0;';
+    swRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;cursor:pointer;padding:2px 0;';
     const swTxt = document.createElement('span');
     swTxt.textContent = '空闲自动预抓评论';
     const swChk = document.createElement('input');
@@ -277,13 +365,6 @@
     swRow.appendChild(swTxt);
     swRow.appendChild(swChk);
     ov.appendChild(swRow);
-
-    const replayLabel = document.createElement('label');
-    const replayCheck = document.createElement('input');
-    replayCheck.type = 'checkbox';
-    replayCheck.checked = cfg.replaySegments;
-    replayLabel.append(replayCheck, ' 实验：预缓存时复用同章段评请求');
-    ov.appendChild(replayLabel);
 
     // Idle prefetch order (high-to-low vs front-to-back)
     const ordRow = document.createElement('div');
@@ -307,33 +388,70 @@
     ordRow.appendChild(ordSel);
     ov.appendChild(ordRow);
 
-    // Idle prefetch interval (seconds) + quick presets
+    // Idle prefetch interval (seconds) + dynamic mode presets
     const rateRow = document.createElement('div');
     rateRow.style.cssText = rowStyle;
     const rateLbl = document.createElement('div');
     rateLbl.style.cssText = 'display:flex;justify-content:space-between;color:#ccc;';
-    rateLbl.innerHTML = '<span>空闲预抓间隔（秒，0.8 ~ 30）</span><span style="color:#888;font-size:11px;">越小越快</span>';
+    const rateLblTxt = document.createElement('span');
+    const rateLblSub = document.createElement('span');
+    rateLblSub.style.cssText = 'color:#888;font-size:11px;';
+    rateLblSub.textContent = '越小越快';
+    rateLbl.appendChild(rateLblTxt);
+    rateLbl.appendChild(rateLblSub);
     const rateInp = document.createElement('input');
     rateInp.type = 'number';
     rateInp.step = '0.1';
-    rateInp.min = '0.8';
     rateInp.max = '30';
-    rateInp.value = (cfg.idleIntervalMs / 1000).toFixed(1);
     rateInp.style.cssText = inpStyle;
     const presets = document.createElement('div');
     presets.style.cssText = 'display:flex;gap:6px;margin-top:2px;';
-    for (const [label, val] of [['较快 1.5s', '1.5'], ['均衡 2.8s', '2.8'], ['温和 5.0s', '5.0'], ['极慢 10s', '10.0']]) {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.textContent = label;
-      b.style.cssText = 'flex:1;padding:2px 4px;border:1px solid #555;border-radius:4px;background:#262626;color:#ddd;cursor:pointer;font-size:11px;';
-      b.onclick = () => { rateInp.value = val; };
-      presets.appendChild(b);
-    }
     rateRow.appendChild(rateLbl);
     rateRow.appendChild(rateInp);
     rateRow.appendChild(presets);
     ov.appendChild(rateRow);
+
+    // Replay pageSize (visible in replay mode)
+    const sizeRow = document.createElement('div');
+    sizeRow.style.cssText = rowStyle;
+    const sizeLbl = document.createElement('span');
+    sizeLbl.textContent = '复用单次评论条数（1 ~ 100，0=网页原值）';
+    sizeLbl.style.color = '#ccc';
+    const sizeInp = document.createElement('input');
+    sizeInp.type = 'number';
+    sizeInp.min = '0';
+    sizeInp.max = '100';
+    sizeInp.step = '1';
+    sizeInp.value = String(cfg.prefetchPageSize);
+    sizeInp.style.cssText = inpStyle;
+    sizeRow.appendChild(sizeLbl);
+    sizeRow.appendChild(sizeInp);
+    ov.appendChild(sizeRow);
+
+    function syncModeUi(mode) {
+      const isReplay = mode === 'replay';
+      modeHint.textContent = isReplay
+        ? '单页模式：自动锁定 1 个主控页，其他标签页自动待命不并行。'
+        : '模拟模式：可点右下角 +工作页 开启多页协同加速。';
+      rateLblTxt.textContent = isReplay ? '请求复用间隔（秒，0.1 ~ 30）' : '模拟预抓间隔（秒，0.8 ~ 30）';
+      rateInp.min = isReplay ? '0.1' : '0.8';
+      rateInp.value = ((isReplay ? cfg.replayIntervalMs : cfg.simulateIntervalMs) / 1000).toFixed(1);
+      sizeRow.style.display = isReplay ? 'flex' : 'none';
+      presets.innerHTML = '';
+      const opts = isReplay
+        ? [['极速 0.1s', '0.1'], ['快速 0.3s', '0.3'], ['均衡 0.8s', '0.8'], ['温和 2.0s', '2.0']]
+        : [['较快 1.5s', '1.5'], ['均衡 2.8s', '2.8'], ['温和 5.0s', '5.0'], ['极慢 10s', '10.0']];
+      for (const [label, val] of opts) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = label;
+        b.style.cssText = 'flex:1;padding:2px 4px;border:1px solid #555;border-radius:4px;background:#262626;color:#ddd;cursor:pointer;font-size:11px;';
+        b.onclick = () => { rateInp.value = val; };
+        presets.appendChild(b);
+      }
+    }
+    syncModeUi(cfg.commentMode);
+    modeSel.onchange = () => syncModeUi(modeSel.value);
 
     // Bridge URL
     const baseRow = document.createElement('div');
@@ -374,25 +492,35 @@
     saveBtn.textContent = '保存';
     saveBtn.style.cssText = 'padding:4px 14px;border:1px solid #2f855a;border-radius:4px;background:#2f855a;color:#fff;cursor:pointer;font-size:12px;font-weight:600;';
     saveBtn.onclick = () => {
+      const mode = modeSel.value === 'replay' ? 'replay' : 'simulate';
+      const minSec = mode === 'replay' ? 0.1 : 0.8;
       const sec = parseFloat(rateInp.value);
-      if (!Number.isFinite(sec) || sec < 0.8 || sec > 30) {
-        alert('空闲预抓间隔请输入 0.8 ~ 30 之间的秒数');
+      if (!Number.isFinite(sec) || sec < minSec || sec > 30) {
+        alert(`间隔时间请输入 ${minSec} ~ 30 之间的秒数`);
+        return;
+      }
+      const psize = Number(sizeInp.value);
+      if (mode === 'replay' && (!Number.isInteger(psize) || psize < 0 || psize > 100)) {
+        alert('单次评论条数请输入 0 ~ 100 的整数');
         return;
       }
       const nextBase = (baseInp.value || '').trim().replace(/\/+$/, '');
       if (nextBase) GM_setValue('bridge', nextBase);
       GM_setValue('token', tokInp.value || '');
       GM_setValue('idle_prefetch', !!swChk.checked);
-      GM_setValue('experimental_segment_replay', replayCheck.checked);
-      if (!replayCheck.checked) segmentTemplate = null;
+      setCommentMode(mode);
+      if (mode === 'replay') {
+        if (cfg.prefetchPageSize !== psize) segmentTemplate = null;
+        GM_setValue('prefetch_page_size', psize);
+      }
       GM_setValue('idle_order', ordSel.value === 'seg_asc' ? 'seg_asc' : 'count_desc');
       const ms = Math.round(sec * 1000);
-      GM_setValue('idle_interval_ms', ms);
-      alog('info', 'cfg_save', `idlePrefetch=${!!swChk.checked} order=${cfg.idleOrder} idleMs=${ms}`, true);
+      GM_setValue(mode === 'replay' ? 'replay_interval_ms' : 'idle_interval_ms', ms);
+      alog('info', 'cfg_save', `mode=${mode} idlePrefetch=${!!swChk.checked} order=${cfg.idleOrder} idleMs=${ms} pageSize=${cfg.prefetchPageSize}`, true);
       if (!swChk.checked && idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
-      if (swChk.checked && !busy && bridgeConnected) scheduleIdlePrefetch(ms);
-      if (!busy && bridgeConnected) {
-        setBadge(swChk.checked ? `在线 · 空闲 (${(ms / 1000).toFixed(1)}s)` : '在线 · 空闲 (预抓关)');
+      if (swChk.checked && !busy && bridgeConnected && !isStandby) scheduleIdlePrefetch(ms);
+      if (!busy && bridgeConnected && !isStandby) {
+        setBadge(swChk.checked ? `${cfg.modeTag} 在线 · 空闲 (${(ms / 1000).toFixed(1)}s)` : `${cfg.modeTag} 在线 · 空闲 (预抓关)`);
       }
       ov.remove();
     };
@@ -407,6 +535,7 @@
     const cur = norm(location.href);
     if (captured.url !== cur) {
       segmentTemplate = null;
+      lastProgressSnap = null;
       captured.url = cur;
       captured.booklist = null;
       captured.reviewsummary = null;
@@ -478,18 +607,21 @@
   let probeSequence = 0;
   let pendingSizeProbe = null;
   async function prefetchClick(el, seg, source, timeout) {
-    const probe = { id: ++probeSequence, seg, source, chapter: location.pathname, size: GM_getValue('prefetch_page_size', 50), matched: false };
-    pendingSizeProbe = probe;
+    // Only rewrite pageSize / seed template in replay mode; simulate mode keeps pure unmodified page clicks.
+    const probe = cfg.replaySegments
+      ? { id: ++probeSequence, seg, source, chapter: location.pathname, size: cfg.prefetchPageSize, matched: false }
+      : null;
+    if (probe) pendingSizeProbe = probe;
     try {
       const waiting = waitSeg(seg, timeout);
       triggerClick(el);
       const result = await waiting;
-      if (!probe.matched || !result.ok) {
+      if (probe && (!probe.matched || !result.ok)) {
         alog('warn', 'size_probe_wait', `source=${source} seg=${seg} matched=${probe.matched} result=${result.reason || 'captured'}`);
       }
       return result;
     } finally {
-      if (pendingSizeProbe === probe) pendingSizeProbe = null;
+      if (probe && pendingSizeProbe === probe) pendingSizeProbe = null;
     }
   }
 
@@ -847,22 +979,24 @@
 
   let badgeWrap = null;
   let badgeTxt = null;
-  let lastBadge = { text: '连接中…', warn: false };
+  let badgeAddBtn = null;
+  let badgeBar = null;
+  let lastBadge = { text: '连接中…', warn: false, progress: null };
 
   function ensureBadgeMounted() {
     if (!document.body) return false;
     if (!badgeWrap) {
       badgeWrap = document.createElement('div');
-      badgeWrap.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:2147483647;display:flex;align-items:center;gap:8px;padding:5px 10px;border-radius:6px;font:12px/1.4 sans-serif;color:#fff;background:rgba(20,20,20,0.82);';
+      badgeWrap.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:2147483647;display:flex;align-items:center;gap:8px;padding:5px 10px 7px;border-radius:6px;font:12px/1.4 sans-serif;color:#fff;background:rgba(20,20,20,0.84);overflow:hidden;box-shadow:0 2px 10px rgba(0,0,0,0.28);';
       badgeTxt = document.createElement('span');
-      const addBtn = document.createElement('button');
-      addBtn.textContent = '+工作页';
-      addBtn.title = '打开一个并行工作标签页以加速批量缓存';
-      addBtn.style.cssText = 'padding:1px 6px;border:1px solid rgba(255,255,255,0.5);border-radius:4px;background:transparent;color:#fff;font-size:11px;cursor:pointer;';
-      addBtn.onclick = openWorkerTab;
+      badgeAddBtn = document.createElement('button');
+      badgeAddBtn.textContent = '+工作页';
+      badgeAddBtn.title = '打开一个并行工作标签页以加速批量缓存（仅模拟模式可用）';
+      badgeAddBtn.style.cssText = 'padding:1px 6px;border:1px solid rgba(255,255,255,0.5);border-radius:4px;background:transparent;color:#fff;font-size:11px;cursor:pointer;';
+      badgeAddBtn.onclick = openWorkerTab;
       const cfgBtn = document.createElement('button');
       cfgBtn.textContent = '设置';
-      cfgBtn.title = '配置空闲自动预抓开关与速率、桥接地址与 Token';
+      cfgBtn.title = '切换评论获取机制（模拟点击/请求复用）、预抓速率与桥接配置';
       cfgBtn.style.cssText = 'padding:1px 6px;border:1px solid rgba(255,255,255,0.4);border-radius:4px;background:transparent;color:#fff;font-size:11px;cursor:pointer;';
       cfgBtn.onclick = showSettingsModal;
       const logBtn = document.createElement('button');
@@ -870,19 +1004,33 @@
       logBtn.title = '查看或复制插件诊断日志（无需开控制台）';
       logBtn.style.cssText = 'padding:1px 6px;border:1px solid rgba(255,255,255,0.4);border-radius:4px;background:transparent;color:#fff;font-size:11px;cursor:pointer;';
       logBtn.onclick = showLogViewer;
+      badgeBar = document.createElement('div');
+      badgeBar.style.cssText = 'position:absolute;left:0;bottom:0;height:2px;width:0%;background:#48bb78;transition:width 0.15s ease;pointer-events:none;display:none;';
       badgeWrap.appendChild(badgeTxt);
-      badgeWrap.appendChild(addBtn);
+      badgeWrap.appendChild(badgeAddBtn);
       badgeWrap.appendChild(cfgBtn);
       badgeWrap.appendChild(logBtn);
+      badgeWrap.appendChild(badgeBar);
       document.body.appendChild(badgeWrap);
     }
     badgeTxt.textContent = `Kindle[${WORKER_ID}]: ${lastBadge.text}`;
-    badgeWrap.style.background = lastBadge.warn ? 'rgba(200,40,40,0.92)' : 'rgba(20,20,20,0.82)';
+    badgeWrap.style.background = lastBadge.warn ? 'rgba(200,40,40,0.92)' : 'rgba(20,20,20,0.84)';
+    if (badgeAddBtn) badgeAddBtn.style.display = cfg.replaySegments ? 'none' : '';
+    if (badgeBar) {
+      if (typeof lastBadge.progress === 'number' && Number.isFinite(lastBadge.progress)) {
+        const pct = Math.max(0, Math.min(100, Math.round(lastBadge.progress * 100)));
+        badgeBar.style.display = 'block';
+        badgeBar.style.width = `${pct}%`;
+      } else {
+        badgeBar.style.display = 'none';
+        badgeBar.style.width = '0%';
+      }
+    }
     return true;
   }
 
-  function setBadge(text, warn = false) {
-    lastBadge = { text, warn: !!warn };
+  function setBadge(text, warn = false, progress = null) {
+    lastBadge = { text, warn: !!warn, progress: typeof progress === 'number' ? progress : null };
     ensureBadgeMounted();
   }
 
@@ -1025,6 +1173,15 @@
     resetCapturedIfNavigated();
     const cached = () => (captured.reviewlists.get(seg) || []).filter(Boolean);
     if (cached().length === 0) {
+      // In replay mode, try fast template replay first before touching the DOM!
+      if (cfg.replaySegments && seg >= 0) {
+        setBadge(`${cfg.modeTag} 拉评 #${seg}…`);
+        const rep = await replaySegment(seg, 'fg');
+        if (rep && rep.ok && cached().length > 0) {
+          alog('info', 'cmt_ok', `seg=${seg} attempt=1 layer=replay`);
+          return cached();
+        }
+      }
       const tFind = Date.now();
       const el = await waitFor(() => findCommentBubble(seg), 6000);
       if (!el) {
@@ -1055,12 +1212,13 @@
         }
         const t0 = Date.now();
         clickTimes.set(seg, t0);
-        const p = waitSeg(seg, 6500);
-        if (attempt === 0) triggerClick(curEl);
-        else {
+        if (attempt === 0) {
+          res = await prefetchClick(curEl, seg, 'fg', 6500);
+        } else {
+          const p = waitSeg(seg, 6500);
           try { curEl.click(); } catch (e) { triggerClick(curEl); }
+          res = await p;
         }
-        res = await p;
         if (res && res.ok) {
           alog('info', 'cmt_ok', `seg=${seg} ms=${Date.now() - t0} attempt=${attempt + 1} layer=${res.layer || 'cache'} ${drawerDiag()}`);
           break;
@@ -1091,7 +1249,7 @@
   async function replaySegment(seg, source) {
     const template = segmentTemplate;
     if (!cfg.replaySegments || !origFetch || !readResponseText || !template || template.chapter !== location.pathname ||
-        seg < 0 || seg === template.seg || template.size !== GM_getValue('prefetch_page_size', 50)) return null;
+        seg < 0 || seg === template.seg || template.size !== cfg.prefetchPageSize) return null;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5500);
     try {
@@ -1138,7 +1296,8 @@
           break;
         }
         const seg = segs[i];
-        setBadge(`拉取评论 ${i + 1}/${segs.length}`);
+        const ratio = (i + 1) / segs.length;
+        setBadge(`${cfg.modeTag} 批量 ${i + 1}/${segs.length} (#${seg})`, false, ratio);
 
         // Reuse if already captured on this chapter URL
         const existing = captured.reviewlists.get(seg);
@@ -1149,7 +1308,9 @@
         }
 
         const tSeg = Date.now();
-        let res = await replaySegment(seg, 'batch');
+        let usedReplay = false;
+        let res = cfg.replaySegments ? await replaySegment(seg, 'batch') : null;
+        if (res && res.ok) usedReplay = true;
         if (location.pathname !== batchChapter) throw new Error('批量缓存期间章节已切换');
         if (!res) {
           if (hasCaptcha()) break;
@@ -1191,7 +1352,7 @@
         // Send a lightweight heartbeat & progress snapshot every 10 segments
         if ((i + 1) % 10 === 0) {
           const elapsed = Date.now() - tBatch;
-          alog('info', 'batch_progress', `jid=${jobId || '-'} ${i + 1}/${segs.length} ok=${okCnt} missB=${missBubbles} missX=${missXhr} avg=${Math.round(elapsed / (i + 1))}ms dom=${document.getElementsByTagName('*').length} heap=${memInfo()} hidden=${document.hidden}`);
+          alog('info', 'batch_progress', `jid=${jobId || '-'} mode=${cfg.commentMode} ${i + 1}/${segs.length} ok=${okCnt} missB=${missBubbles} missX=${missXhr} avg=${Math.round(elapsed / (i + 1))}ms dom=${document.getElementsByTagName('*').length} heap=${memInfo()} hidden=${document.hidden}`);
           if (jobId) {
             api('POST', '/agent/status', {
               job_id: jobId, state: 'working', worker_id: WORKER_ID,
@@ -1200,12 +1361,16 @@
           }
         }
 
-        // Yield to browser paint/GC every segment and periodically clear drawer DOM
-        await nextFrame();
-        await sleep(180);
-        if ((i + 1) % 15 === 0) {
-          dismissOverlays();
-          await sleep(120);
+        // Pace: replay mode respects replayIntervalMs (down to 100ms, no DOM paint overhead); simulate yields to paint/GC.
+        if (usedReplay) {
+          await sleep(cfg.replayIntervalMs);
+        } else {
+          await nextFrame();
+          await sleep(180);
+          if ((i + 1) % 15 === 0) {
+            dismissOverlays();
+            await sleep(120);
+          }
         }
       }
       dismissOverlays();
@@ -1244,16 +1409,18 @@
 
   function scheduleIdlePrefetch(delayMs = cfg.idleIntervalMs) {
     if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
-    if (!cfg.idlePrefetch) return;
-    const base = Math.max(800, Number(delayMs) || cfg.idleIntervalMs);
-    const jitter = Math.floor(Math.random() * Math.min(800, Math.round(base * 0.25)));
+    if (!cfg.idlePrefetch || isStandby) return;
+    const minMs = cfg.replaySegments ? 100 : 800;
+    const base = Math.max(minMs, Number(delayMs) || cfg.idleIntervalMs);
+    const maxJitter = cfg.replaySegments ? Math.min(150, Math.round(base * 0.2)) : Math.min(800, Math.round(base * 0.25));
+    const jitter = maxJitter > 0 ? Math.floor(Math.random() * maxJitter) : 0;
     idleTimer = setTimeout(runIdlePrefetchStep, base + jitter);
   }
 
   async function runIdlePrefetchStep() {
     idleTimer = null;
     resetCapturedIfNavigated();
-    if (!cfg.idlePrefetch || !bridgeConnected || busy || idleInFlight) return;
+    if (!cfg.idlePrefetch || !bridgeConnected || busy || idleInFlight || isStandby) return;
     if (hasCaptcha()) return;
     const idleChapter = location.pathname;
     const ids = currentChapterIds();
@@ -1263,8 +1430,9 @@
     const { candidates, cntBySeg, totalEligible } = listIdleCandidates();
     if (candidates.length === 0) {
       idleDoneForUrl = captured.url;
-      alog('info', 'idle_prefetch_done', `ch=${ids.chapterId} cached=${captured.reviewlists.size}/${totalEligible}`);
-      if (!busy) setBadge(`在线 · 本章已缓 ${captured.reviewlists.size}/${totalEligible}`);
+      lastProgressSnap = { done: captured.reviewlists.size, total: totalEligible, url: captured.url };
+      alog('info', 'idle_prefetch_done', `mode=${cfg.commentMode} ch=${ids.chapterId} cached=${captured.reviewlists.size}/${totalEligible}`);
+      if (!busy) setBadge(`${cfg.modeTag} 本章已缓 ${captured.reviewlists.size}/${totalEligible} (100%)`, false, 1);
       return;
     }
 
@@ -1273,7 +1441,7 @@
     let shouldReschedule = true;
     let nextDelay = cfg.idleIntervalMs;
     try {
-      // Coordinate across all open tabs via bridge: skip already-cached & sibling-claimed segments!
+      // Coordinate via bridge: skip already-cached & sibling-claimed segments (and enforce single-tab in replay mode)
       let chosenSeg = null;
       let cachedCount = captured.reviewlists.size;
       let total = totalEligible;
@@ -1284,7 +1452,14 @@
           book_id: ids.bookId,
           chapter_id: ids.chapterId,
           candidates,
+          mode: cfg.commentMode,
         }, 8000);
+        if (claim && claim.standby) {
+          isStandby = true;
+          shouldReschedule = false;
+          setBadge(`[复用] 单页待命 (主控: ${claim.leader || '?'})`);
+          return;
+        }
         chosenSeg = claim.segment !== null && claim.segment !== undefined ? Number(claim.segment) : null;
         cachedCount = Number(claim.cached_count || 0);
         total = Number(claim.total || totalEligible);
@@ -1296,7 +1471,7 @@
         allCached = chosenSeg === null;
       }
 
-      if (location.pathname !== idleChapter || busy || !cfg.idlePrefetch || hasCaptcha()) {
+      if (location.pathname !== idleChapter || busy || !cfg.idlePrefetch || hasCaptcha() || isStandby) {
         shouldReschedule = false;
         return;
       }
@@ -1304,9 +1479,10 @@
       if (chosenSeg === null) {
         if (allCached) {
           idleDoneForUrl = captured.url;
+          lastProgressSnap = { done: cachedCount, total, url: captured.url };
           shouldReschedule = false;
-          alog('info', 'idle_prefetch_done', `ch=${ids.chapterId} shared_cached=${cachedCount}/${total}`);
-          if (!busy) setBadge(`在线 · 本章已缓 ${cachedCount}/${total}`);
+          alog('info', 'idle_prefetch_done', `mode=${cfg.commentMode} ch=${ids.chapterId} shared_cached=${cachedCount}/${total}`);
+          if (!busy) setBadge(`${cfg.modeTag} 本章已缓 ${cachedCount}/${total} (100%)`, false, 1);
         } else {
           // Remaining segments are currently claimed by sibling tabs; check again shortly
           nextDelay = 2000;
@@ -1316,14 +1492,19 @@
 
       const next = { seg: chosenSeg, cnt: cntBySeg.get(chosenSeg) || 0 };
       const doneCnt = Math.min(total, cachedCount + 1);
+      const ratio = total > 0 ? doneCnt / total : 0;
+      const pct = Math.round(ratio * 100);
       const t0 = Date.now();
       let payloadJson = null;
+
+      // Always show live progress in bottom-right widget for BOTH replay and simulate modes!
+      setBadge(`${cfg.modeTag} 预缓 ${doneCnt}/${total} (${pct}%) #${next.seg}:${next.cnt}评`, false, ratio);
 
       // Fast-path: if this tab already has it in memory (e.g. previous upload timed out), upload directly without clicking!
       const localList = captured.reviewlists.get(next.seg);
       if (localList && localList[0]) {
         payloadJson = localList[0];
-      } else {
+      } else if (cfg.replaySegments) {
         const replay = await replaySegment(next.seg, 'idle');
         payloadJson = replay?.json;
       }
@@ -1332,14 +1513,13 @@
         const el = findCommentBubble(next.seg);
         if (!el) {
           idleTried.add(next.seg);
-          nextDelay = 1000;
+          nextDelay = cfg.replaySegments ? Math.max(200, cfg.replayIntervalMs) : 1000;
           return;
         }
         if (busy || hasCaptcha()) {
           shouldReschedule = false;
           return;
         }
-        setBadge(`在线 · 共享预缓 ${doneCnt}/${total} (#${next.seg}:${next.cnt}评)`);
         clickTimes.set(next.seg, t0);
         const res = await prefetchClick(el, next.seg, 'idle', 5500);
         if (res && res.ok && res.json) {
@@ -1347,12 +1527,12 @@
         } else {
           idleFailStreak++;
           idleTried.add(next.seg);
-          alog('warn', 'idle_prefetch_miss', `seg=${next.seg} reason=${res ? res.reason : 'none'} streak=${idleFailStreak}`);
+          alog('warn', 'idle_prefetch_miss', `mode=${cfg.commentMode} seg=${next.seg} reason=${res ? res.reason : 'none'} streak=${idleFailStreak}`);
           return;
         }
       }
 
-      // AWAIT bridge upload so Chrome's 6-connection pool never backs up and drops prefetch_comment!
+      // AWAIT bridge upload so connection pool never backs up and drops prefetch_comment!
       try {
         await api('POST', '/agent/prefetch_comment', {
           worker_id: WORKER_ID,
@@ -1362,10 +1542,20 @@
           payload: payloadJson,
         }, 10000);
         idleFailStreak = 0;
-        alog('info', 'idle_prefetch_ok', `seg=${next.seg} cnt=${next.cnt} ms=${Date.now() - t0} prog=${doneCnt}/${total}`);
+        lastProgressSnap = { done: doneCnt, total, url: captured.url };
+        if (!busy) {
+          setBadge(
+            doneCnt >= total
+              ? `${cfg.modeTag} 本章已缓 ${doneCnt}/${total} (100%)`
+              : `${cfg.modeTag} 预缓 ${doneCnt}/${total} (${pct}%)`,
+            false,
+            ratio
+          );
+        }
+        alog('info', 'idle_prefetch_ok', `mode=${cfg.commentMode} seg=${next.seg} cnt=${next.cnt} ms=${Date.now() - t0} prog=${doneCnt}/${total}`);
       } catch (e) {
         alog('warn', 'idle_upload_err', `seg=${next.seg} err=${String(e && e.message || e)}`);
-        nextDelay = Math.max(2000, cfg.idleIntervalMs);
+        nextDelay = Math.max(1500, cfg.idleIntervalMs);
       }
     } finally {
       idleInFlight = false;
@@ -1373,7 +1563,7 @@
         const ws = idleDoneWaiters.splice(0);
         for (const fn of ws) { try { fn(true); } catch (e) { /* noop */ } }
       }
-      if (shouldReschedule && !busy && bridgeConnected && cfg.idlePrefetch && idleFailStreak < 3 && idleDoneForUrl !== captured.url) {
+      if (shouldReschedule && !busy && bridgeConnected && cfg.idlePrefetch && !isStandby && idleFailStreak < 3 && idleDoneForUrl !== captured.url) {
         scheduleIdlePrefetch(nextDelay);
       }
     }
@@ -1429,7 +1619,7 @@
       // wait=0 returns in ~1ms and releases the socket immediately, eliminating multi-tab HOL blocking on Edge/Tampermonkey!
       job = await api(
         'GET',
-        `/agent/job?wait=0&worker_id=${encodeURIComponent(WORKER_ID)}&url=${encodeURIComponent(location.href)}`,
+        `/agent/job?wait=0&worker_id=${encodeURIComponent(WORKER_ID)}&url=${encodeURIComponent(location.href)}&mode=${encodeURIComponent(cfg.commentMode)}`,
         null,
         8000
       );
@@ -1440,10 +1630,18 @@
       await sleep(2000);
       return false;
     }
+    if (job.standby) {
+      isStandby = true;
+      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      setBadge(`[复用] 单页待命 (主控: ${job.leader || '?'})`);
+      await sleep(1500);
+      return false;
+    }
+    isStandby = false;
     if (job.idle) {
       if (job.warm_url && !onTarget(job.warm_url) && !hasCaptcha()) {
         if (job.nav_ok) {
-          setBadge('预热当前阅读章…');
+          setBadge(`${cfg.modeTag} 预热当前阅读章…`);
           alog('info', 'warm_nav', `to=${job.warm_url}`, true);
           location.href = job.warm_url;
           await sleep(2000);
@@ -1452,7 +1650,21 @@
         await sleep(Math.min((job.nav_wait || 1) * 1000, 3000));
         return false;
       }
-      if (!idleInFlight) setBadge(cfg.idlePrefetch ? '在线 · 空闲' : '在线 · 空闲 (预抓关)');
+      if (!idleInFlight) {
+        const snap = lastProgressSnap && lastProgressSnap.url === captured.url ? lastProgressSnap : null;
+        if (snap && snap.total > 0) {
+          const pct = Math.round((snap.done / snap.total) * 100);
+          setBadge(
+            snap.done >= snap.total
+              ? `${cfg.modeTag} 本章已缓 ${snap.done}/${snap.total} (100%)`
+              : `${cfg.modeTag} 预缓 ${snap.done}/${snap.total} (${pct}%)`,
+            false,
+            snap.done / snap.total
+          );
+        } else {
+          setBadge(cfg.idlePrefetch ? `${cfg.modeTag} 在线 · 空闲` : `${cfg.modeTag} 在线 · 空闲 (预抓关)`);
+        }
+      }
       if (!idleInFlight && !idleTimer) scheduleIdlePrefetch(cfg.idleIntervalMs);
       await sleep(document.hidden ? 900 : 450);
       return true;
@@ -1522,7 +1734,7 @@
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', `v0.4.7 rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${GM_getValue('prefetch_page_size', 50) || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
+  alog('info', 'boot', `v0.5.0 mode=${cfg.commentMode} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }

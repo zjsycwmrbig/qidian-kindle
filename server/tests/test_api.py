@@ -198,3 +198,33 @@ def test_shared_multi_tab_prefetch_claim(tmp_path):
         "worker_id": "w1", "book_id": "100", "chapter_id": "200", "candidates": [10, 20, 30]
     }).json()
     assert r4["segment"] is None and r4["cached_count"] == 3 and r4["all_cached"] is True
+
+
+def test_replay_mode_single_tab_leader(tmp_path):
+    app = create_app(Settings(token="t", cache_dir=tmp_path, min_nav_interval=0))
+    c = TestClient(app)
+    hdr = {"X-Token": "t"}
+
+    # w1 polls in replay mode -> becomes single-tab leader
+    j1 = c.get("/agent/job?wait=0&worker_id=w1&mode=replay", headers=hdr).json()
+    assert j1["idle"] is True and not j1.get("standby")
+
+    # w2 polls in replay mode -> forced into standby pointing to w1
+    j2 = c.get("/agent/job?wait=0&worker_id=w2&mode=replay", headers=hdr).json()
+    assert j2["idle"] is True and j2["standby"] is True and j2["leader"] == "w1"
+
+    # w2 prefetch_claim in replay mode -> blocked as standby; w1 succeeds
+    p2 = c.post("/agent/prefetch_claim", headers=hdr, json={
+        "worker_id": "w2", "book_id": "100", "chapter_id": "200", "candidates": [1, 2], "mode": "replay"
+    }).json()
+    assert p2["segment"] is None and p2["standby"] is True and p2["leader"] == "w1"
+
+    p1 = c.post("/agent/prefetch_claim", headers=hdr, json={
+        "worker_id": "w1", "book_id": "100", "chapter_id": "200", "candidates": [1, 2], "mode": "replay"
+    }).json()
+    assert p1["segment"] == 1 and not p1.get("standby")
+
+    # w1 releases leader -> w2 immediately takes over
+    c.post("/agent/release_leader", headers=hdr, json={"worker_id": "w1"})
+    j2_after = c.get("/agent/job?wait=0&worker_id=w2&mode=replay", headers=hdr).json()
+    assert j2_after["idle"] is True and not j2_after.get("standby")
