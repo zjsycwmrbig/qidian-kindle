@@ -87,6 +87,14 @@ class PrefetchReplyReq(BaseModel):
     payload: dict
 
 
+class PrefetchBatchReq(BaseModel):
+    worker_id: str | None = None
+    book_id: str
+    chapter_id: str
+    comments: list[dict] = []
+    replies: list[dict] = []
+
+
 class PrefetchClaimReq(BaseModel):
     worker_id: str | None = None
     book_id: str
@@ -257,6 +265,18 @@ def create_app(settings: Settings | None = None, relay: Relay | None = None) -> 
         rids = [str(c.get("rootReviewId") or c.get("reviewId")) for c in rows if int(c.get("rootReviewReplyCount") or 0) > 0 and (c.get("rootReviewId") or c.get("reviewId"))]
         cached_rids = rl.cached_reply_ids(r.book_id, r.chapter_id, rids) if rids else []
         return {"ok": True, "saved": saved, "cached_replies": cached_rids}
+
+    @app.get("/agent/chapter_cache_state")
+    async def agent_chapter_cache_state(
+        book_id: str, chapter_id: str, worker_id: str | None = None, mode: str = "replay"
+    ):
+        return rl.chapter_cache_state(worker_id, book_id, chapter_id, mode=mode)
+
+    @app.post("/agent/prefetch_batch")
+    async def agent_prefetch_batch(r: PrefetchBatchReq):
+        rl._touch_worker(r.worker_id)
+        counts = rl.store_prefetched_batch(r.book_id, r.chapter_id, r.comments, r.replies)
+        return {"ok": True, **counts}
 
     @app.post("/agent/prefetch_reply")
     async def agent_prefetch_reply(r: PrefetchReplyReq):

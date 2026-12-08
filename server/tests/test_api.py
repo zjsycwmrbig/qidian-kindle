@@ -276,3 +276,32 @@ def test_comment_page2_and_replies_prefetch(tmp_path):
     t.join(timeout=5)
     assert p2.status_code == 200 and p2.json()["page"] == 2 and p2.json()["has_more"] is False
     assert p2.json()["comments"][0]["content"] == "第二页评论"
+
+
+def test_chapter_cache_state_and_prefetch_batch(tmp_path):
+    app = create_app(Settings(token="t", cache_dir=tmp_path, min_nav_interval=0))
+    c = TestClient(app)
+    hdr = {"X-Token": "t"}
+
+    st0 = c.get("/agent/chapter_cache_state?book_id=100&chapter_id=200&worker_id=w1&mode=replay", headers=hdr).json()
+    assert st0["standby"] is False and st0["cached_segments"] == [] and st0["cached_replies"] == []
+
+    # Second tab in replay mode gets standby
+    st_other = c.get("/agent/chapter_cache_state?book_id=100&chapter_id=200&worker_id=w2&mode=replay", headers=hdr).json()
+    assert st_other["standby"] is True and st_other["leader"] == "w1"
+
+    # Batch store 2 comments + 1 reply in one call
+    b = c.post("/agent/prefetch_batch", headers=hdr, json={
+        "worker_id": "w1", "book_id": "100", "chapter_id": "200",
+        "comments": [
+            {"segment": 1, "payload": {"code": 0, "data": {"total": 1, "isEnd": 1, "list": [{"reviewId": "11", "content": "c1"}]}}},
+            {"segment": 2, "payload": {"code": 0, "data": {"total": 1, "isEnd": 1, "list": [{"reviewId": "22", "content": "c2"}]}}},
+        ],
+        "replies": [
+            {"root_id": "11", "payload": {"code": 0, "data": {"total": 1, "isEnd": 1, "list": [{"reviewId": "111", "rootReviewId": "11", "content": "r1"}]}}},
+        ],
+    }).json()
+    assert b["ok"] is True and b["comments_saved"] == 2 and b["replies_saved"] == 1
+
+    st1 = c.get("/agent/chapter_cache_state?book_id=100&chapter_id=200&worker_id=w1&mode=replay", headers=hdr).json()
+    assert st1["cached_segments"] == [1, 2] and st1["cached_replies"] == ["11"]

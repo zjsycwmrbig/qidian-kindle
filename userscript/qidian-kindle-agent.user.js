@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.6.2
-// @description  单页请求复用评论引擎（原模拟点击模式已禁用保留代码）：最低 0.1s 间隔 + 条数改写，支持一级评论分页、子评论按需获取与预缓存（仅抓一级+子评首批），右下角实时进度条，遇验证码仅上报。
+// @version      0.7.0
+// @description  单页请求复用极速评论引擎：Web Worker 定时器消除后台 1s 节流、两阶段预抓（先全章一级评论→再子评论首批）、非阻塞批量入库、最低 0.1s 间隔、右下角实时进度条，遇验证码仅上报。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
 // @supportURL   https://github.com/zjsycwmrbig/qidian-kindle/issues
@@ -111,7 +111,7 @@
     const next = !cfg.idlePrefetch;
     GM_setValue('idle_prefetch', next);
     alog('info', 'idle_toggle', `mode=${cfg.commentMode} enabled=${next} interval=${cfg.idleIntervalMs}ms`, true);
-    if (!next && idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    if (!next && idleTimer) { fastClearTimeout(idleTimer); idleTimer = null; }
     if (next && !busy && bridgeConnected && !isStandby) scheduleIdlePrefetch(cfg.idleIntervalMs);
     if (!busy && bridgeConnected && !isStandby) setBadge(next ? `${cfg.modeTag} 在线 · 空闲 (${(cfg.idleIntervalMs / 1000).toFixed(1)}s)` : `${cfg.modeTag} 在线 · 空闲 (预抓关)`);
     alert(`空闲自动预抓评论已${next ? '开启' : '关闭'}（${cfg.modeTag} 当前间隔 ${(cfg.idleIntervalMs / 1000).toFixed(1)} 秒）`);
@@ -180,7 +180,97 @@
   let idleTimer = null;
   let idleDoneWaiters = [];
   let isStandby = false;
-  let lastProgressSnap = null; // { done, total, url }
+  let lastProgressSnap = null; // { text, ratio, url }
+
+  // Unthrottled Web Worker timer: bypasses Chrome/Edge 1000ms background-tab setTimeout throttling!
+  const timerWorker = (() => {
+    try {
+      const src = 'const m=new Map();self.onmessage=e=>{const d=e.data;if(d.op==="s"){m.set(d.id,setTimeout(()=>{m.delete(d.id);self.postMessage(d.id);},d.ms));}else if(d.op==="c"){clearTimeout(m.get(d.id));m.delete(d.id);}};';
+      const u = URL.createObjectURL(new Blob([src], { type: 'application/javascript' }));
+      const w = new Worker(u);
+      URL.revokeObjectURL(u);
+      const cbs = new Map();
+      let seq = 0;
+      w.onmessage = (e) => {
+        const cb = cbs.get(e.data);
+        if (cb) { cbs.delete(e.data); try { cb(); } catch (err) { /* noop */ } }
+      };
+      return {
+        set(fn, ms) { const id = ++seq; cbs.set(id, fn); w.postMessage({ op: 's', id, ms }); return id; },
+        clear(id) { if (!id) return; cbs.delete(id); w.postMessage({ op: 'c', id }); },
+      };
+    } catch (e) { return null; }
+  })();
+  const fastSetTimeout = (fn, ms) => (timerWorker ? { w: true, id: timerWorker.set(fn, ms) } : { w: false, id: setTimeout(fn, ms) });
+  const fastClearTimeout = (h) => { if (!h) return; if (h.w && timerWorker) timerWorker.clear(h.id); else clearTimeout(h.id); };
+  const fastSleep = (ms) => new Promise((r) => fastSetTimeout(r, ms));
+
+  // Per-chapter two-phase prefetch state (Phase 1: all level-1 comments -> Phase 2: page-1 sub-comments)
+  let idleChapterState = null;
+  function getIdleChapterState(url) {
+    if (!idleChapterState || idleChapterState.url !== url) {
+      idleChapterState = {
+        url,
+        synced: false,
+        cachedSegs: new Set(),
+        cachedReplies: new Set(),
+        replyQueue: [],     // [{ seg, rootId }]
+        replyQueuedSet: new Set(),
+        replyDone: 0,
+        phase1DoneLogged: false,
+      };
+    }
+    return idleChapterState;
+  }
+
+  // Non-blocking background batch uploader (max 1 HTTP request in flight, never stalls Qidian replay loop!)
+  let uploadPending = null; // { bookId, chapterId, comments: [], replies: [] }
+  let uploadInFlight = false;
+  let uploadTimer = null;
+
+  function enqueuePrefetchUpload(ids, kind, item) {
+    if (!ids) return;
+    if (uploadPending && (uploadPending.bookId !== ids.bookId || uploadPending.chapterId !== ids.chapterId)) {
+      flushPrefetchUploads(true);
+    }
+    if (!uploadPending) {
+      uploadPending = { bookId: ids.bookId, chapterId: ids.chapterId, comments: [], replies: [] };
+    }
+    if (kind === 'comment') uploadPending.comments.push(item);
+    else uploadPending.replies.push(item);
+    const totalPending = uploadPending.comments.length + uploadPending.replies.length;
+    if (totalPending >= 4) {
+      flushPrefetchUploads(false);
+    } else if (!uploadTimer) {
+      uploadTimer = fastSetTimeout(() => { uploadTimer = null; flushPrefetchUploads(false); }, 1200);
+    }
+  }
+
+  function flushPrefetchUploads(force = false) {
+    if (uploadTimer) { fastClearTimeout(uploadTimer); uploadTimer = null; }
+    if (!uploadPending || (uploadInFlight && !force)) return;
+    if (uploadPending.comments.length === 0 && uploadPending.replies.length === 0) {
+      uploadPending = null;
+      return;
+    }
+    const batch = uploadPending;
+    uploadPending = null;
+    uploadInFlight = true;
+    api('POST', '/agent/prefetch_batch', {
+      worker_id: WORKER_ID,
+      book_id: batch.bookId,
+      chapter_id: batch.chapterId,
+      comments: batch.comments,
+      replies: batch.replies,
+    }, 12000).catch((err) => {
+      alog('warn', 'prefetch_batch_err', `c=${batch.comments.length} r=${batch.replies.length} err=${String(err && err.message || err)}`);
+    }).finally(() => {
+      uploadInFlight = false;
+      if (uploadPending && (uploadPending.comments.length + uploadPending.replies.length) > 0) {
+        flushPrefetchUploads(false);
+      }
+    });
+  }
 
   function releaseReplayLeader() {
     try {
@@ -275,8 +365,8 @@
   }
 
   try {
-    window.addEventListener('pagehide', () => { flushLogs(); if (cfg.replaySegments) releaseReplayLeader(); });
-    window.addEventListener('beforeunload', () => { flushLogs(); if (cfg.replaySegments) releaseReplayLeader(); });
+    window.addEventListener('pagehide', () => { flushPrefetchUploads(true); flushLogs(); if (cfg.replaySegments) releaseReplayLeader(); });
+    window.addEventListener('beforeunload', () => { flushPrefetchUploads(true); flushLogs(); if (cfg.replaySegments) releaseReplayLeader(); });
   } catch (e) { /* noop */ }
   function showLogViewer() {
     if (!document.body) return;
@@ -527,7 +617,7 @@
       const ms = Math.round(sec * 1000);
       GM_setValue(mode === 'replay' ? 'replay_interval_ms' : 'idle_interval_ms', ms);
       alog('info', 'cfg_save', `mode=${mode} idlePrefetch=${!!swChk.checked} order=${cfg.idleOrder} idleMs=${ms} pageSize=${cfg.prefetchPageSize}`, true);
-      if (!swChk.checked && idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      if (!swChk.checked && idleTimer) { fastClearTimeout(idleTimer); idleTimer = null; }
       if (swChk.checked && !busy && bridgeConnected && !isStandby) scheduleIdlePrefetch(ms);
       if (!busy && bridgeConnected && !isStandby) {
         setBadge(swChk.checked ? `${cfg.modeTag} 在线 · 空闲 (${(ms / 1000).toFixed(1)}s)` : `${cfg.modeTag} 在线 · 空闲 (预抓关)`);
@@ -547,6 +637,8 @@
       segmentTemplate = null;
       replyTemplate = null;
       replySeedFailedUrl = '';
+      flushPrefetchUploads(true);
+      idleChapterState = null;
       lastProgressSnap = null;
       captured.url = cur;
       captured.booklist = null;
@@ -1666,7 +1758,7 @@
           } catch (e) { /* ignore transient upload err */ }
         }
       }
-      if (i + 1 < todo.length) await sleep(cfg.replayIntervalMs);
+      if (i + 1 < todo.length) await fastSleep(cfg.replayIntervalMs);
     }
     return fetched;
   }
@@ -1754,9 +1846,9 @@
           }
         }
 
-        // Pace: replay mode respects replayIntervalMs (down to 100ms, no DOM paint overhead); simulate yields to paint/GC.
+        // Pace: replay mode respects replayIntervalMs (down to 100ms via unthrottled Worker timer); simulate yields to paint/GC.
         if (usedReplay) {
-          await sleep(cfg.replayIntervalMs);
+          await fastSleep(cfg.replayIntervalMs);
         } else {
           await nextFrame();
           await sleep(180);
@@ -1801,13 +1893,25 @@
   }
 
   function scheduleIdlePrefetch(delayMs = cfg.idleIntervalMs) {
-    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    if (idleTimer) { fastClearTimeout(idleTimer); idleTimer = null; }
     if (!cfg.idlePrefetch || isStandby) return;
     const minMs = cfg.replaySegments ? 100 : 800;
     const base = Math.max(minMs, Number(delayMs) || cfg.idleIntervalMs);
-    const maxJitter = cfg.replaySegments ? Math.min(150, Math.round(base * 0.2)) : Math.min(800, Math.round(base * 0.25));
+    const maxJitter = cfg.replaySegments ? Math.min(80, Math.round(base * 0.15)) : Math.min(800, Math.round(base * 0.25));
     const jitter = maxJitter > 0 ? Math.floor(Math.random() * maxJitter) : 0;
-    idleTimer = setTimeout(runIdlePrefetchStep, base + jitter);
+    idleTimer = fastSetTimeout(runIdlePrefetchStep, base + jitter);
+  }
+
+  function collectLevel1Replies(st, seg, level1Json) {
+    const rows = (level1Json && level1Json.data && Array.isArray(level1Json.data.list)) ? level1Json.data.list : [];
+    for (const c of rows) {
+      const rc = Number(c && c.rootReviewReplyCount || 0);
+      const rid = String(c && (c.rootReviewId || c.reviewId) || '');
+      if (rc > 0 && rid && !st.cachedReplies.has(rid) && !st.replyQueuedSet.has(rid)) {
+        st.replyQueuedSet.add(rid);
+        st.replyQueue.push({ seg, rootId: rid });
+      }
+    }
   }
 
   async function runIdlePrefetchStep() {
@@ -1821,47 +1925,41 @@
     if (idleDoneForUrl === captured.url || idleFailStreak >= 3) return;
 
     const { candidates, cntBySeg, totalEligible } = listIdleCandidates();
-    if (candidates.length === 0) {
+    if (totalEligible === 0) {
       idleDoneForUrl = captured.url;
-      lastProgressSnap = { done: captured.reviewlists.size, total: totalEligible, url: captured.url };
-      alog('info', 'idle_prefetch_done', `mode=${cfg.commentMode} ch=${ids.chapterId} cached=${captured.reviewlists.size}/${totalEligible}`);
-      if (!busy) setBadge(`${cfg.modeTag} 本章已缓 ${captured.reviewlists.size}/${totalEligible} (100%)`, false, 1);
       return;
     }
 
-    // Lock BEFORE any async bridge call so tick() / timers can NEVER spawn overlapping coroutines on this tab!
+    // Lock BEFORE any async call so tick() / timers can NEVER spawn overlapping coroutines on this tab!
     idleInFlight = true;
     let shouldReschedule = true;
     let nextDelay = cfg.idleIntervalMs;
     try {
-      // Coordinate via bridge: skip already-cached & sibling-claimed segments (and enforce single-tab in replay mode)
-      let chosenSeg = null;
-      let cachedCount = captured.reviewlists.size;
-      let total = totalEligible;
-      let allCached = false;
-      try {
-        const claim = await api('POST', '/agent/prefetch_claim', {
-          worker_id: WORKER_ID,
-          book_id: ids.bookId,
-          chapter_id: ids.chapterId,
-          candidates,
-          mode: cfg.commentMode,
-        }, 8000);
-        if (claim && claim.standby) {
-          isStandby = true;
-          shouldReschedule = false;
-          setBadge(`[复用] 单页待命 (主控: ${claim.leader || '?'})`);
-          return;
+      const st = getIdleChapterState(captured.url);
+
+      // 1) One-shot sync of already-cached segments & replies from bridge on entering chapter (eliminates 100+ claim RTTs!)
+      if (!st.synced) {
+        try {
+          const snap = await api(
+            'GET',
+            `/agent/chapter_cache_state?book_id=${encodeURIComponent(ids.bookId)}&chapter_id=${encodeURIComponent(ids.chapterId)}&worker_id=${encodeURIComponent(WORKER_ID)}&mode=${encodeURIComponent(cfg.commentMode)}`,
+            null,
+            8000
+          );
+          if (snap && snap.standby) {
+            isStandby = true;
+            shouldReschedule = false;
+            setBadge(`[复用] 单页待命 (主控: ${snap.leader || '?'})`);
+            return;
+          }
+          for (const s of (snap.cached_segments || [])) st.cachedSegs.add(Number(s));
+          for (const r of (snap.cached_replies || [])) st.cachedReplies.add(String(r));
+          st.synced = true;
+          alog('info', 'idle_sync', `ch=${ids.chapterId} cachedSegs=${st.cachedSegs.size}/${totalEligible} cachedReplies=${st.cachedReplies.size}`);
+        } catch (e) {
+          // Graceful fallback if bridge unreachable/older
+          st.synced = true;
         }
-        chosenSeg = claim.segment !== null && claim.segment !== undefined ? Number(claim.segment) : null;
-        cachedCount = Number(claim.cached_count || 0);
-        total = Number(claim.total || totalEligible);
-        allCached = !!claim.all_cached;
-      } catch (e) {
-        // Fallback for older bridge without /agent/prefetch_claim
-        const localNext = candidates.find((s) => !captured.reviewlists.has(s));
-        chosenSeg = localNext !== undefined ? localNext : null;
-        allCached = chosenSeg === null;
       }
 
       if (location.pathname !== idleChapter || busy || !cfg.idlePrefetch || hasCaptcha() || isStandby) {
@@ -1869,91 +1967,122 @@
         return;
       }
 
-      if (chosenSeg === null) {
-        if (allCached) {
-          idleDoneForUrl = captured.url;
-          lastProgressSnap = { done: cachedCount, total, url: captured.url };
-          shouldReschedule = false;
-          alog('info', 'idle_prefetch_done', `mode=${cfg.commentMode} ch=${ids.chapterId} shared_cached=${cachedCount}/${total}`);
-          if (!busy) setBadge(`${cfg.modeTag} 本章已缓 ${cachedCount}/${total} (100%)`, false, 1);
+      // 2) PHASE 1: Prefetch ALL uncached level-1 comments FIRST (fast sweep across entire chapter!)
+      const nextSeg = candidates.find((s) => !st.cachedSegs.has(s));
+      if (nextSeg !== undefined) {
+        const cnt = cntBySeg.get(nextSeg) || 0;
+        const doneCnt = Math.min(totalEligible, st.cachedSegs.size + 1);
+        const ratio = totalEligible > 0 ? doneCnt / totalEligible : 0;
+        const pct = Math.round(ratio * 100);
+        const t0 = Date.now();
+        let payloadJson = null;
+
+        setBadge(`${cfg.modeTag} 一级预缓 ${doneCnt}/${totalEligible} (${pct}%) #${nextSeg}:${cnt}评`, false, ratio);
+
+        const localList = captured.reviewlists.get(nextSeg);
+        if (localList && localList[0]) {
+          payloadJson = localList[0];
+        } else if (cfg.replaySegments) {
+          const replay = await replaySegment(nextSeg, 'idle', 1);
+          payloadJson = replay?.json;
+        }
+        if (location.pathname !== idleChapter) return;
+        if (!payloadJson) {
+          const el = findCommentBubble(nextSeg);
+          if (!el) {
+            idleTried.add(nextSeg);
+            nextDelay = cfg.replaySegments ? Math.max(100, cfg.replayIntervalMs) : 1000;
+            return;
+          }
+          if (busy || hasCaptcha()) {
+            shouldReschedule = false;
+            return;
+          }
+          clickTimes.set(nextSeg, t0);
+          const res = await prefetchClick(el, nextSeg, 'idle', 5500);
+          if (res && res.ok && res.json) {
+            payloadJson = res.json;
+          } else {
+            idleFailStreak++;
+            idleTried.add(nextSeg);
+            alog('warn', 'idle_prefetch_miss', `mode=${cfg.commentMode} seg=${nextSeg} reason=${res ? res.reason : 'none'} streak=${idleFailStreak}`);
+            return;
+          }
+        }
+
+        // Queue non-blocking batch upload (0ms wait — does NOT stall the next Qidian request!)
+        idleFailStreak = 0;
+        st.cachedSegs.add(nextSeg);
+        collectLevel1Replies(st, nextSeg, payloadJson);
+        enqueuePrefetchUpload(ids, 'comment', { segment: nextSeg, payload: payloadJson });
+
+        const text = `${cfg.modeTag} 一级预缓 ${st.cachedSegs.size}/${totalEligible} (${pct}%)`;
+        lastProgressSnap = { text, ratio, url: captured.url };
+        if (!busy) setBadge(text, false, ratio);
+        alog('info', 'idle_prefetch_ok', `phase=1 seg=${nextSeg} cnt=${cnt} ms=${Date.now() - t0} prog=${st.cachedSegs.size}/${totalEligible} qReplies=${st.replyQueue.length}`);
+        return;
+      }
+
+      // Phase 1 finished! Flush level-1 batch right away and log milestone.
+      if (!st.phase1DoneLogged) {
+        st.phase1DoneLogged = true;
+        flushPrefetchUploads(false);
+        alog('info', 'idle_phase1_done', `ch=${ids.chapterId} segs=${st.cachedSegs.size}/${totalEligible} pendingReplies=${st.replyQueue.length}`);
+      }
+
+      // 3) PHASE 2: Prefetch ONLY page-1 sub-comments for queued level-1 comments (non-recursive!)
+      while (st.replyQueue.length > 0 && st.cachedReplies.has(st.replyQueue[0].rootId)) {
+        st.replyQueue.shift();
+      }
+      if (st.replyQueue.length > 0 && cfg.replaySegments) {
+        const item = st.replyQueue.shift();
+        const totalR = st.replyDone + 1 + st.replyQueue.length;
+        const doneR = st.replyDone + 1;
+        const ratio = totalR > 0 ? doneR / totalR : 1;
+        const pct = Math.round(ratio * 100);
+        const t0 = Date.now();
+
+        setBadge(`${cfg.modeTag} 子评预缓 ${doneR}/${totalR} (${pct}%)`, false, ratio);
+
+        let rjson = captured.replylists.get(`${item.rootId}:1`) || null;
+        if (!rjson) {
+          const hasTpl = (replyTemplate && replyTemplate.chapter === idleChapter) || (segmentTemplate && segmentTemplate.chapter === idleChapter);
+          if (!hasTpl && replySeedFailedUrl !== captured.url) {
+            await seedReplyTemplate(item.seg, item.rootId);
+          }
+          if (location.pathname !== idleChapter) return;
+          rjson = captured.replylists.get(`${item.rootId}:1`) || null;
+          if (!rjson) {
+            const rep = await replayReplies(item.rootId, item.seg, 1, 'idle_reply');
+            rjson = rep && rep.ok ? rep.json : null;
+          }
+        }
+        if (location.pathname !== idleChapter) return;
+        if (rjson) {
+          idleFailStreak = 0;
+          st.cachedReplies.add(item.rootId);
+          st.replyDone++;
+          enqueuePrefetchUpload(ids, 'reply', { root_id: item.rootId, payload: rjson });
+          const text = `${cfg.modeTag} 子评预缓 ${st.replyDone}/${totalR} (${pct}%)`;
+          lastProgressSnap = { text, ratio, url: captured.url };
+          if (!busy) setBadge(text, false, ratio);
+          alog('info', 'idle_reply_ok', `phase=2 seg=${item.seg} rootId=${item.rootId} ms=${Date.now() - t0} prog=${st.replyDone}/${totalR}`);
         } else {
-          // Remaining segments are currently claimed by sibling tabs; check again shortly
-          nextDelay = 2000;
+          idleFailStreak++;
         }
         return;
       }
 
-      const next = { seg: chosenSeg, cnt: cntBySeg.get(chosenSeg) || 0 };
-      const doneCnt = Math.min(total, cachedCount + 1);
-      const ratio = total > 0 ? doneCnt / total : 0;
-      const pct = Math.round(ratio * 100);
-      const t0 = Date.now();
-      let payloadJson = null;
-
-      // Always show live progress in bottom-right widget for BOTH replay and simulate modes!
-      setBadge(`${cfg.modeTag} 预缓 ${doneCnt}/${total} (${pct}%) #${next.seg}:${next.cnt}评`, false, ratio);
-
-      // Fast-path: if this tab already has it in memory (e.g. previous upload timed out), upload directly without clicking!
-      const localList = captured.reviewlists.get(next.seg);
-      if (localList && localList[0]) {
-        payloadJson = localList[0];
-      } else if (cfg.replaySegments) {
-        const replay = await replaySegment(next.seg, 'idle');
-        payloadJson = replay?.json;
-      }
-      if (location.pathname !== idleChapter) return;
-      if (!payloadJson) {
-        const el = findCommentBubble(next.seg);
-        if (!el) {
-          idleTried.add(next.seg);
-          nextDelay = cfg.replaySegments ? Math.max(200, cfg.replayIntervalMs) : 1000;
-          return;
-        }
-        if (busy || hasCaptcha()) {
-          shouldReschedule = false;
-          return;
-        }
-        clickTimes.set(next.seg, t0);
-        const res = await prefetchClick(el, next.seg, 'idle', 5500);
-        if (res && res.ok && res.json) {
-          payloadJson = res.json;
-        } else {
-          idleFailStreak++;
-          idleTried.add(next.seg);
-          alog('warn', 'idle_prefetch_miss', `mode=${cfg.commentMode} seg=${next.seg} reason=${res ? res.reason : 'none'} streak=${idleFailStreak}`);
-          return;
-        }
-      }
-
-      // AWAIT bridge upload so connection pool never backs up and drops prefetch_comment!
-      try {
-        const up = await api('POST', '/agent/prefetch_comment', {
-          worker_id: WORKER_ID,
-          book_id: ids.bookId,
-          chapter_id: ids.chapterId,
-          segment: next.seg,
-          payload: payloadJson,
-        }, 10000);
-        idleFailStreak = 0;
-        // Also prefetch ONLY page 1 of sub-comments for level-1 comments with replies (non-recursive).
-        if (!busy && cfg.replaySegments && location.pathname === idleChapter) {
-          await prefetchSegmentRepliesPage1(ids, next.seg, payloadJson, up && up.cached_replies, 'idle_reply');
-        }
-        lastProgressSnap = { done: doneCnt, total, url: captured.url };
-        if (!busy) {
-          setBadge(
-            doneCnt >= total
-              ? `${cfg.modeTag} 本章已缓 ${doneCnt}/${total} (100%)`
-              : `${cfg.modeTag} 预缓 ${doneCnt}/${total} (${pct}%)`,
-            false,
-            ratio
-          );
-        }
-        alog('info', 'idle_prefetch_ok', `mode=${cfg.commentMode} seg=${next.seg} cnt=${next.cnt} ms=${Date.now() - t0} prog=${doneCnt}/${total}`);
-      } catch (e) {
-        alog('warn', 'idle_upload_err', `seg=${next.seg} err=${String(e && e.message || e)}`);
-        nextDelay = Math.max(1500, cfg.idleIntervalMs);
-      }
+      // Both Phase 1 and Phase 2 complete!
+      flushPrefetchUploads(true);
+      idleDoneForUrl = captured.url;
+      shouldReschedule = false;
+      const doneTxt = st.replyDone > 0
+        ? `${cfg.modeTag} 本章全缓 ${st.cachedSegs.size}段+${st.replyDone}子评 (100%)`
+        : `${cfg.modeTag} 本章已缓 ${st.cachedSegs.size}/${totalEligible} (100%)`;
+      lastProgressSnap = { text: doneTxt, ratio: 1, url: captured.url };
+      alog('info', 'idle_prefetch_done', `ch=${ids.chapterId} segs=${st.cachedSegs.size}/${totalEligible} replies=${st.replyDone}`);
+      if (!busy) setBadge(doneTxt, false, 1);
     } finally {
       idleInFlight = false;
       if (idleDoneWaiters.length) {
@@ -2097,7 +2226,7 @@
     }
     if (job.standby) {
       isStandby = true;
-      if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+      if (idleTimer) { fastClearTimeout(idleTimer); idleTimer = null; }
       setBadge(`[复用] 单页待命 (主控: ${job.leader || '?'})`);
       await sleep(1500);
       return false;
@@ -2106,6 +2235,7 @@
     if (job.idle) {
       if (job.warm_url && !onTarget(job.warm_url) && !hasCaptcha()) {
         if (job.nav_ok) {
+          flushPrefetchUploads(true);
           setBadge(`${cfg.modeTag} 预热当前阅读章…`);
           alog('info', 'warm_nav', `to=${job.warm_url}`, true);
           location.href = job.warm_url;
@@ -2117,24 +2247,18 @@
       }
       if (!idleInFlight) {
         const snap = lastProgressSnap && lastProgressSnap.url === captured.url ? lastProgressSnap : null;
-        if (snap && snap.total > 0) {
-          const pct = Math.round((snap.done / snap.total) * 100);
-          setBadge(
-            snap.done >= snap.total
-              ? `${cfg.modeTag} 本章已缓 ${snap.done}/${snap.total} (100%)`
-              : `${cfg.modeTag} 预缓 ${snap.done}/${snap.total} (${pct}%)`,
-            false,
-            snap.done / snap.total
-          );
+        if (snap && snap.text) {
+          setBadge(snap.text, false, snap.ratio);
         } else {
           setBadge(cfg.idlePrefetch ? `${cfg.modeTag} 在线 · 空闲` : `${cfg.modeTag} 在线 · 空闲 (预抓关)`);
         }
       }
       if (!idleInFlight && !idleTimer) scheduleIdlePrefetch(cfg.idleIntervalMs);
-      await sleep(document.hidden ? 900 : 450);
+      await fastSleep(document.hidden ? 900 : 450);
       return true;
     }
-    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    if (idleTimer) { fastClearTimeout(idleTimer); idleTimer = null; }
+    flushPrefetchUploads(false);
     busy = true;
     try {
       installXhrHooks('job');
@@ -2199,7 +2323,7 @@
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', `v0.6.2 mode=${cfg.commentMode} simDisabled=${SIMULATE_MODE_DISABLED} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
+  alog('info', 'boot', `v0.7.0 mode=${cfg.commentMode} simDisabled=${SIMULATE_MODE_DISABLED} timerWorker=${!!timerWorker} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }

@@ -3,13 +3,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](server/pyproject.toml)
 [![KOReader Plugin](https://img.shields.io/badge/KOReader-Plugin-222222.svg)](plugin/qidian.koplugin/)
-[![Userscript v0.6.2](https://img.shields.io/badge/Userscript-v0.6.2-006837.svg)](https://raw.githubusercontent.com/zjsycwmrbig/qidian-kindle/main/userscript/qidian-kindle-agent.user.js)
+[![Userscript v0.7.0](https://img.shields.io/badge/Userscript-v0.7.0-006837.svg)](https://raw.githubusercontent.com/zjsycwmrbig/qidian-kindle/main/userscript/qidian-kindle-agent.user.js)
 
 在 Kindle（KOReader）上原生阅读**起点中文网**书架、目录、已订阅 VIP 章节与**本章说 / 段评**的局域网桥接方案。
 
 > **一键安装油猴脚本**（已安装 Tampermonkey / Violentmonkey / Userscripts 的浏览器点击即弹出安装界面，并支持后续自动更新）：
 >
-> 👉 **[点击一键安装 `qidian-kindle-agent.user.js` (v0.6.2)](https://raw.githubusercontent.com/zjsycwmrbig/qidian-kindle/main/userscript/qidian-kindle-agent.user.js)**
+> 👉 **[点击一键安装 `qidian-kindle-agent.user.js` (v0.7.0)](https://raw.githubusercontent.com/zjsycwmrbig/qidian-kindle/main/userscript/qidian-kindle-agent.user.js)**
 
 ---
 
@@ -36,10 +36,10 @@ Kindle (KOReader 插件) ──HTTP──▶ 局域网桥接服务 (FastAPI, :87
   - 支持在目录中长按单章按当前评论策略缓存，或按范围（`第 X ~ Y 章` / 整卷 / 剩余全部）交给桥接服务后台多标签页并行缓存。
   - 评论按策略筛选（仅热评 / 阈值 / 热评或阈值 / 全部 / 仅正文），完成后 Kindle 自动静默增量同步。
   - **紧凑存储**：每章评论合并为 1 个紧凑 Lua 文件，大幅减少 FAT32 小文件簇浪费。
-- **单页请求复用评论引擎 & 子评论/分页浏览（v0.6.0）**：
-  - **请求复用引擎（单页高速）**：原模拟点击模式已禁用（代码保留），统一采用同章模板请求复用 + `pageSize` 改写（1~100），间隔最低支持 **`0.1s`**；服务端与前端双重强制单页主控（多余标签页自动待命不并行）。
-  - **一级评论分页 + 子评论（楼中楼）浏览**：Kindle 侧栏中含子评论的评论带有左侧竖条与 `↳ 查看 N 条子评论 ▸` 可点击视觉标识，点击即可展开子评论；一级评论与子评论列表末尾在还有后续数据时均提供 **「加载下一页」** 按钮按需追加刷新。
-  - **节制预缓存范围**：空闲预抓与批量缓存仅预获取一级评论第 1 批与其子评论第 1 批，绝不递归拉取全部分页；右下角悬浮控件实时展示进度条。
+- **单页请求复用极速评论引擎 & 子评论/分页浏览（v0.7.0）**：
+  - **请求复用引擎（单页高速）**：原模拟点击模式已禁用（代码保留），统一采用同章模板请求复用 + `pageSize` 改写（1~100），间隔最低支持 **`0.1s`**；采用内联 Web Worker 定时器突破浏览器后台标签页 1000ms 节流，配合进章一次性缓存同步与非阻塞批量入库（`/agent/prefetch_batch`），后台预抓提速 5~6 倍。
+  - **两阶段节制预缓存**：先高速扫完本章全部一级评论第 1 批，再按顺序补抓含回复评论的子评论第 1 批，绝不递归拉取全部分页；右下角悬浮控件实时展示两阶段进度条。
+  - **一级评论分页 + 子评论（楼中楼）浏览**：Kindle 侧栏中含子评论的评论以左侧黑色竖条 + `评 N` 简洁区分，点击整条进入子评论页；首屏回滑自动返回父评论/阅读页，列表末尾提供 **「加载下一页」** 按钮按需追加刷新。
 - **可轮转本地诊断日志**：
   - 桥接服务与油猴脚本全链路诊断日志（Hook 命中层、气泡定位、点击耗时、重试原因、DOM/内存占用）统一批量写入本地 `server/logs/bridge.log`，总上限默认 **1 MB**（`512 KB × 2` 轮转分卷），自动过滤空闲心跳刷屏。
 

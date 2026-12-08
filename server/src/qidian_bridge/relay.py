@@ -68,6 +68,7 @@ class Relay:
         self._cached_cm_keys: set[tuple[str, str, int]] = set()
         self._scanned_cm_chapters: set[tuple[str, str]] = set()
         self._cached_rp_keys: set[tuple[str, str, str]] = set()
+        self._scanned_rp_chapters: set[tuple[str, str]] = set()
         self._replay_leader: tuple[str, float] | None = None  # (worker_id, expire_ts)
         self._load_batch_state()
 
@@ -290,6 +291,69 @@ class Relay:
                     mid = name[len(prefix):-len(suffix)]
                     if mid.lstrip("-").isdigit():
                         self._cached_cm_keys.add((bid, cid, int(mid)))
+
+    def _scan_cached_rp_chapter(self, bid: str, cid: str) -> None:
+        ch_key = (bid, cid)
+        if ch_key in self._scanned_rp_chapters:
+            return
+        self._scanned_rp_chapters.add(ch_key)
+        for k in list(self._cache.keys()):
+            if len(k) >= 5 and k[0] == "rp" and str(k[1]) == bid and str(k[2]) == cid and int(k[4]) == 1:
+                self._cached_rp_keys.add((bid, cid, str(k[3])))
+        if self.s.cache_dir and self.s.cache_dir.is_dir():
+            pat = f"rp_{bid}_{cid}_*_1.json"
+            prefix = f"rp_{bid}_{cid}_"
+            suffix = "_1.json"
+            for p in self.s.cache_dir.glob(pat):
+                name = p.name
+                if name.startswith(prefix) and name.endswith(suffix):
+                    mid = name[len(prefix):-len(suffix)]
+                    if mid:
+                        self._cached_rp_keys.add((bid, cid, mid))
+
+    def chapter_cache_state(
+        self, worker_id: str | None, book_id: str, chapter_id: str, mode: str = "replay"
+    ) -> dict[str, Any]:
+        self._check_id(book_id, chapter_id)
+        wid = self._touch_worker(worker_id)
+        if mode == "replay":
+            is_leader, leader_wid = self._check_replay_leader(wid)
+            if not is_leader:
+                return {"standby": True, "leader": leader_wid, "cached_segments": [], "cached_replies": []}
+        bid, cid = str(book_id), str(chapter_id)
+        self._scan_cached_cm_chapter(bid, cid)
+        self._scan_cached_rp_chapter(bid, cid)
+        segs = sorted(seg for (b, c, seg) in self._cached_cm_keys if b == bid and c == cid)
+        rids = sorted(rid for (b, c, rid) in self._cached_rp_keys if b == bid and c == cid)
+        return {"standby": False, "cached_segments": segs, "cached_replies": rids}
+
+    def store_prefetched_batch(
+        self,
+        book_id: str,
+        chapter_id: str,
+        comments: list[dict[str, Any]],
+        replies: list[dict[str, Any]],
+    ) -> dict[str, int]:
+        self._check_id(book_id, chapter_id)
+        c_saved = 0
+        r_saved = 0
+        for item in comments:
+            try:
+                seg = int(item["segment"])
+                payload = item["payload"]
+                if self.store_prefetched_comment(book_id, chapter_id, seg, payload):
+                    c_saved += 1
+            except Exception:  # noqa: BLE001
+                continue
+        for item in replies:
+            try:
+                rid = str(item["root_id"])
+                payload = item["payload"]
+                if self.store_prefetched_reply(book_id, chapter_id, rid, payload):
+                    r_saved += 1
+            except Exception:  # noqa: BLE001
+                continue
+        return {"comments_saved": c_saved, "replies_saved": r_saved}
 
     def _check_replay_leader(self, wid: str) -> tuple[bool, str]:
         """Enforce single-tab exclusivity in replay mode with automatic 6s failover."""
