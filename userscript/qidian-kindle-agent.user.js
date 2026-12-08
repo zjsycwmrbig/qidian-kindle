@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.6.1
+// @version      0.6.2
 // @description  单页请求复用评论引擎（原模拟点击模式已禁用保留代码）：最低 0.1s 间隔 + 条数改写，支持一级评论分页、子评论按需获取与预缓存（仅抓一级+子评首批），右下角实时进度条，遇验证码仅上报。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
@@ -789,7 +789,9 @@
         replyTemplate = probe.candidate;
         replyTemplate.ids = new Set(rows.map(c => String(c?.reviewId || c?.replyId || '')).filter(Boolean));
         replySeedFailedUrl = '';
-        alog('info', 'reply_template', `path=${new URL(replyTemplate.url).pathname} idParam=${replyTemplate.idParam} pageParam=${replyTemplate.pageParam} rootId=${replyTemplate.rootId} rows=${rows.length}`, true);
+        const uObj = new URL(replyTemplate.url);
+        const qKeys = Array.from(uObj.searchParams.keys()).join(',');
+        alog('info', 'reply_template', `path=${uObj.pathname} idParam=${replyTemplate.idParam} pageParam=${replyTemplate.pageParam} keys=[${qKeys}] rootId=${replyTemplate.rootId} rows=${rows.length}`, true);
       }
       return;
     }
@@ -1531,8 +1533,41 @@
     }
   }
 
+  function buildDerivedReplyTemplate() {
+    const base = segmentTemplate;
+    if (!base || base.chapter !== location.pathname) return null;
+    try {
+      const u = new URL(base.url);
+      if (!/\/chapterreview\/reviewlist\/?$/i.test(u.pathname)) return null;
+      u.pathname = u.pathname.replace(/\/reviewlist\/?$/i, '/quotereviewlist');
+      // Remove segmentId (quotereviewlist keys by reviewId); preserve bookId, chapterId, _csrfToken, etc.
+      const clean = u.search.replace(/^\?/, '').split('&').filter((f) => {
+        if (!f) return false;
+        const eq = f.indexOf('=');
+        const k = eq >= 0 ? decodeURIComponent(f.slice(0, eq)) : decodeURIComponent(f);
+        return k !== 'segmentId';
+      });
+      u.search = clean.length ? '?' + clean.join('&') : '';
+      return {
+        chapter: base.chapter,
+        url: u.href,
+        idParam: 'reviewId',
+        pageParam: 'page',
+        sizeParam: 'pageSize',
+        size: cfg.prefetchPageSize,
+        rootId: '',
+        headers: base.headers,
+        credentials: base.credentials,
+        derived: true,
+      };
+    } catch (e) {
+      return null;
+    }
+  }
+
   async function replayReplies(rootId, seg, page = 1, source = 'reply') {
-    const template = replyTemplate;
+    const direct = replyTemplate && replyTemplate.chapter === location.pathname ? replyTemplate : null;
+    const template = direct || buildDerivedReplyTemplate();
     const rid = String(rootId || '');
     const pno = Math.max(1, Number(page) || 1);
     if (!cfg.replaySegments || !origFetch || !readResponseText || !template || template.chapter !== location.pathname || !rid) {
@@ -1542,12 +1577,15 @@
     const timeout = setTimeout(() => controller.abort(), 5500);
     try {
       const url = new URL(template.url);
-      url.search = replaceQueryParam(url.search, template.idParam, rid);
-      url.search = replaceQueryParam(url.search, template.pageParam, pno);
+      url.search = replaceQueryParam(url.search, template.idParam || 'reviewId', rid);
+      url.search = replaceQueryParam(url.search, template.pageParam || 'page', pno);
+      if (cfg.prefetchPageSize > 0) {
+        url.search = replaceQueryParam(url.search, template.sizeParam || 'pageSize', cfg.prefetchPageSize);
+      }
       if (url.searchParams.has('segmentId') && seg >= 0) {
         url.search = replaceQueryParam(url.search, 'segmentId', seg);
       }
-      alog('info', 'reply_replay_request', `source=${source} rootId=${rid} page=${pno}`);
+      alog('info', 'reply_replay_request', `source=${source} derived=${!!template.derived} rootId=${rid} page=${pno} pageSize=${cfg.prefetchPageSize || 'orig'}`);
       const response = await origFetch.call(W, url.href, {
         headers: template.headers, credentials: template.credentials, signal: controller.signal, redirect: 'error', cache: 'no-store',
       });
@@ -1564,11 +1602,15 @@
       }
       if (template.chapter !== location.pathname || hasCaptcha()) return null;
       captured.replylists.set(`${rid}:${pno}`, json);
-      alog('info', 'reply_replay_ok', `source=${source} rootId=${rid} page=${pno} rows=${rows.length} total=${(json.data || {}).total ?? '?'} isEnd=${(json.data || {}).isEnd ?? '?'}`);
+      // Promote derived template to active replyTemplate once proven working on this chapter!
+      if (template.derived && !replyTemplate) {
+        replyTemplate = { ...template, derived: false, rootId: rid };
+      }
+      alog('info', 'reply_replay_ok', `source=${source} derived=${!!template.derived} rootId=${rid} page=${pno} rows=${rows.length} total=${(json.data || {}).total ?? '?'} isEnd=${(json.data || {}).isEnd ?? '?'}`);
       return { ok: true, json };
     } catch (err) {
-      if (pno === 1 && replyTemplate === template) replyTemplate = null;
-      alog('warn', 'reply_replay_err', `source=${source} rootId=${rid} page=${pno} reason=${err.message}`);
+      if (pno === 1 && !template.derived && replyTemplate === template) replyTemplate = null;
+      alog('warn', 'reply_replay_err', `source=${source} derived=${!!template.derived} rootId=${rid} page=${pno} reason=${err.message}`);
       return null;
     } finally { clearTimeout(timeout); }
   }
@@ -1590,10 +1632,11 @@
     }
     if (todo.length === 0) return 0;
 
-    // Seed replyTemplate at most once per chapter; if seeding fails, skip gracefully without breaking level-1 prefetch.
-    if (!replyTemplate || replyTemplate.chapter !== chapter) {
+    // Can replay directly via replyTemplate OR derived from segmentTemplate (zero extra DOM clicks!).
+    const hasTemplate = (replyTemplate && replyTemplate.chapter === chapter) || (segmentTemplate && segmentTemplate.chapter === chapter);
+    if (!hasTemplate) {
       if (replySeedFailedUrl === captured.url) return 0;
-      if (busy || hasCaptcha() || location.pathname !== chapter) return 0;
+      if ((source === 'idle_reply' && busy) || hasCaptcha() || location.pathname !== chapter) return 0;
       const seeded = await seedReplyTemplate(seg, todo[0]);
       if (!seeded || location.pathname !== chapter) return 0;
     }
@@ -2003,14 +2046,29 @@
       const hit = captured.replylists.get(`${rid}:${page}`);
       if (hit) return { replylist: hit };
       setBadge(`${cfg.modeTag} 拉子评 P${page}…`);
-      if (!replyTemplate || replyTemplate.chapter !== location.pathname) {
-        const seeded = await seedReplyTemplate(seg, rid);
-        const afterSeed = captured.replylists.get(`${rid}:${page}`);
-        if (afterSeed) return { replylist: afterSeed };
-        if (!seeded) throw new Error(`未捕获到子评论模板 root_id=${rid}`);
-      }
-      const rep = await replayReplies(rid, seg, page, 'fg_reply');
+
+      // 1) Try direct replay via replyTemplate OR derived directly from segmentTemplate (/reviewlist -> /quotereviewlist)!
+      let rep = await replayReplies(rid, seg, page, 'fg_reply');
       if (rep && rep.ok && rep.json) return { replylist: rep.json };
+
+      // 2) If segmentTemplate isn't seeded yet on this chapter, 1 bubble click seeds segmentTemplate -> derive quotereviewlist!
+      if ((!segmentTemplate || segmentTemplate.chapter !== location.pathname) && seg >= 0) {
+        const bubble = await waitFor(() => findCommentBubble(seg), 5000);
+        if (bubble) {
+          await prefetchClick(bubble, seg, 'fg_reply_seg_seed', 6500);
+          rep = await replayReplies(rid, seg, page, 'fg_reply_derived');
+          if (rep && rep.ok && rep.json) return { replylist: rep.json };
+        }
+      }
+
+      // 3) Final fallback: seed replyTemplate via clicking reply trigger inside drawer
+      const seeded = await seedReplyTemplate(seg, rid);
+      const afterSeed = captured.replylists.get(`${rid}:${page}`);
+      if (afterSeed) return { replylist: afterSeed };
+      if (seeded) {
+        rep = await replayReplies(rid, seg, page, 'fg_reply_seeded');
+        if (rep && rep.ok && rep.json) return { replylist: rep.json };
+      }
       throw new Error(`获取子评论失败 root_id=${rid} page=${page}`);
     },
   };
@@ -2141,7 +2199,7 @@
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', `v0.6.1 mode=${cfg.commentMode} simDisabled=${SIMULATE_MODE_DISABLED} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
+  alog('info', 'boot', `v0.6.2 mode=${cfg.commentMode} simDisabled=${SIMULATE_MODE_DISABLED} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }
