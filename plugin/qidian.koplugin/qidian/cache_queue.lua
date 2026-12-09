@@ -181,8 +181,9 @@ function Queue.removeTask(id, cb)
     end)
 end
 
--- Bulk-pull Mac-cached chapters + comments to Kindle disk in 10-chapter chunks (~1s per 30 chapters).
--- When `silent == true`, runs purely in background via Async.run without blocking dialogs.
+-- Bulk-pull Mac-cached chapters + comments to Kindle disk in 5-chapter chunks.
+-- All disk I/O (comments, HTML/EPUB packing, font downloads) runs INSIDE the Async.run child
+-- process so megabytes of chapter/comment data never cross the IPC pipe or block the UI thread!
 function Queue.pullTask(task, on_done, silent)
     if _syncing then
         if on_done then on_done(0, 0, "正在同步中，请稍候") end
@@ -195,10 +196,26 @@ function Queue.pullTask(task, on_done, silent)
     end
     local bid = tostring(task.book_id)
     local btitle = task.book_title
+    -- Skip chapters already cached locally during silent auto-sync so 1 missing chapter never re-pulls 100+ chapters.
+    local targets = ready
+    if silent then
+        local local_set = Cache.chapterSet(bid)
+        targets = {}
+        for _i, cid in ipairs(ready) do
+            if not local_set[tostring(cid)] then
+                targets[#targets + 1] = tostring(cid)
+            end
+        end
+        if #targets == 0 then
+            _auto_synced_marks[task.id] = #ready
+            if on_done then on_done(0, 0, nil) end
+            return
+        end
+    end
     local chunks = {}
-    for i = 1, #ready, 10 do
+    for i = 1, #targets, 5 do
         local chunk = {}
-        for j = i, math.min(#ready, i + 9) do chunk[#chunk + 1] = tostring(ready[j]) end
+        for j = i, math.min(#targets, i + 4) do chunk[#chunk + 1] = tostring(targets[j]) end
         chunks[#chunks + 1] = chunk
     end
 
@@ -214,33 +231,42 @@ function Queue.pullTask(task, on_done, silent)
             if on_done then on_done(ch_saved, cmt_saved, nil) end
             return
         end
+        local chunk = chunks[idx]
+        local function workerPullAndSave()
+            local res, err = Api.batchPull(bid, chunk)
+            if not res then return nil, err end
+            local c_n, m_n = 0, 0
+            -- Bulk-save comments before buildHtml marks solid border.
+            for cid, seg_map in pairs(res.comments or {}) do
+                m_n = m_n + Cache.saveChapterComments(bid, cid, seg_map)
+            end
+            for _i, ch in ipairs(res.chapters or {}) do
+                local cid = tostring(ch.chapter_id)
+                local meta = Reader.makeMeta(bid, ch, btitle)
+                Cache.saveChapter(bid, cid, Reader.buildHtml(ch, bid), meta)
+                c_n = c_n + 1
+            end
+            return { ch_saved = c_n, cmt_saved = m_n }
+        end
+
         local function handleChunk(res, err)
             if not res then
                 _syncing = false
                 if on_done then on_done(ch_saved, cmt_saved, err) end
                 return
             end
-            -- Bulk-save comments (1 compact file per chapter) before buildHtml marks solid border!
-            for cid, seg_map in pairs(res.comments or {}) do
-                cmt_saved = cmt_saved + Cache.saveChapterComments(bid, cid, seg_map)
-            end
-            for _i, ch in ipairs(res.chapters or {}) do
-                local cid = tostring(ch.chapter_id)
-                local meta = Reader.makeMeta(bid, ch, btitle)
-                Cache.saveChapter(bid, cid, Reader.buildHtml(ch, bid), meta)
-                ch_saved = ch_saved + 1
-            end
+            ch_saved = ch_saved + (tonumber(res.ch_saved) or 0)
+            cmt_saved = cmt_saved + (tonumber(res.cmt_saved) or 0)
             nextChunk(idx + 1)
         end
 
         if silent then
-            Async.run(function() return Api.batchPull(bid, chunks[idx]) end, function(ok, res, err)
+            Async.run(workerPullAndSave, function(ok, res, err)
                 handleChunk(ok and res or nil, err)
-            end)
+            end, { background = true, timeout_s = 60 })
         else
-            Api.async(function()
-                return Api.batchPull(bid, chunks[idx])
-            end, string.format("正在同步到本机（第 %d/%d 批）…", idx, #chunks), handleChunk)
+            Api.async(workerPullAndSave,
+                string.format("正在同步到本机（第 %d/%d 批）…", idx, #chunks), handleChunk)
         end
     end
     nextChunk(1)

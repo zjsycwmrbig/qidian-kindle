@@ -394,13 +394,16 @@ local function scheduleBackgroundWork(meta)
                 return
             end
             prefetch_handle = Async.run(function()
-                return Api.chapter(meta.book_id, cid, false)
-            end, function(ok, ch)
+                local ch, err = Api.chapter(meta.book_id, cid, false)
+                if not ch then return nil, err end
+                local cmeta = makeMeta(meta.book_id, ch, meta.book_title)
+                local p, serr = Cache.saveChapter(meta.book_id, cid, buildHtml(ch, meta.book_id), cmeta)
+                if not p then return nil, serr end
+                return cmeta
+            end, function(ok, cmeta)
                 prefetch_handle = nil
                 if my_gen ~= prefetch_gen then return end
-                if ok and ch then
-                    local cmeta = makeMeta(meta.book_id, ch, meta.book_title)
-                    Cache.saveChapter(meta.book_id, cid, buildHtml(ch, meta.book_id), cmeta)
+                if ok and cmeta then
                     if inc_cmt then
                         UIManager:scheduleIn(1.5, function()
                             cacheChapterComments(my_gen, meta.book_id, cid, cmeta, function()
@@ -454,18 +457,19 @@ function Reader:open(book_id, chapter_id, book_title, force_refresh)
         end
     end
     local label = force_refresh and _("正在强制刷新本章…") or _("正在加载章节…")
-    Api.async(function() return Api.chapter(book_id, chapter_id, force_refresh) end, label, function(ch, err)
-        if not ch then
+    Api.async(function()
+        local ch, err, code = Api.chapter(book_id, chapter_id, force_refresh)
+        if not ch then return nil, err, code end
+        local path, meta = Cache.saveChapter(book_id, chapter_id, buildHtml(ch, book_id),
+            makeMeta(book_id, ch, book_title))
+        if not path then return nil, tostring(meta) end
+        return { path = path, meta = meta }
+    end, label, function(res, err)
+        if not res or not res.path then
             UIManager:show(InfoMessage:new{ text = _("章节加载失败: ") .. tostring(err) })
             return
         end
-        local path, meta = Cache.saveChapter(book_id, chapter_id, buildHtml(ch, book_id),
-            makeMeta(book_id, ch, book_title))
-        if not path then
-            UIManager:show(InfoMessage:new{ text = tostring(meta) })
-            return
-        end
-        openLocal(book_id, chapter_id, path, meta)
+        openLocal(book_id, chapter_id, res.path, res.meta)
     end)
 end
 
