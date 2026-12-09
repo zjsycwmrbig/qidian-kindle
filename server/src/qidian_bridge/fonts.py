@@ -13,6 +13,7 @@ from io import BytesIO
 from typing import Any
 
 from fontTools.fontBuilder import FontBuilder
+from fontTools.pens.transformPen import TransformPen
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 from fontTools.ttLib import TTFont
 
@@ -116,7 +117,11 @@ def _paragraph_runs(paragraph: dict[str, Any], page_families: list[str]) -> list
             continue
         text = str(run.get("text") or "")
         families = _family_list(run.get("families"))
-        out.append({"text": text, "families": families or page_families})
+        out.append({
+            "text": text,
+            "families": families or page_families,
+            "flip_x": run.get("flip_x") is True,
+        })
     return out
 
 
@@ -222,11 +227,15 @@ def compose_chapter_font(
             identity.update(str(paragraph.get("text") or "").encode("utf-8"))
             for run in _paragraph_runs(paragraph, normalized_page_families):
                 identity.update(str(run.get("text") or "").encode("utf-8"))
-                identity.update(("\x1f".join(_family_list(run.get("families"))) + "\x1e").encode("utf-8"))
+                identity.update((
+                    "\x1f".join(_family_list(run.get("families")))
+                    + ("\x1cflip" if run.get("flip_x") is True else "")
+                    + "\x1e"
+                ).encode("utf-8"))
         composite_family = f"{COMPOSITE_FAMILY_PREFIX}-{identity.hexdigest()[:12]}"
 
         # Resolve every (face, source codepoint) pair used by the chapter.
-        pair_counts: dict[tuple[int, int], int] = {}
+        pair_counts: dict[tuple[int, int, bool], int] = {}
         missing = 0
         plain = 0
         for paragraph in paragraphs:
@@ -247,7 +256,7 @@ def compose_chapter_font(
                         else:
                             plain += 1
                         continue
-                    key = (face.index, cp)
+                    key = (face.index, cp, run.get("flip_x") is True)
                     pair_counts[key] = pair_counts.get(key, 0) + 1
 
         if not pair_counts:
@@ -255,31 +264,31 @@ def compose_chapter_font(
                 # The chapter uses a dynamic font resource but every paragraph
                 # was replaced by visible innerText. Keep a one-glyph font so
                 # the existing EPUB packaging path remains valid.
-                pair_counts[(faces[0].index, min(faces[0].cmap))] = 0
+                pair_counts[(faces[0].index, min(faces[0].cmap), False)] = 0
             else:
                 raise ValueError("no encrypted glyphs selected")
 
         # Preserve the original codepoint whenever possible so CREngine can
         # apply normal CJK line breaking. Conflicting faces get PUA aliases.
-        pair_to_outcp: dict[tuple[int, int], int] = {}
-        cp_owner: dict[int, int] = {}
+        pair_to_outcp: dict[tuple[int, int, bool], int] = {}
+        cp_owner: dict[int, tuple[int, bool]] = {}
         next_pua = PUA_FIRST
         pua_aliases = 0
         for key in sorted(pair_counts, key=lambda item: (item[1], item[0])):
-            face_index, cp = key
+            face_index, cp, flip_x = key
             owner = cp_owner.get(cp)
             if owner is None:
-                cp_owner[cp] = face_index
+                cp_owner[cp] = (face_index, flip_x)
                 pair_to_outcp[key] = cp
                 continue
-            if owner == face_index:
+            if owner == (face_index, flip_x):
                 pair_to_outcp[key] = cp
                 continue
             while next_pua in cp_owner and next_pua <= PUA_LAST:
                 next_pua += 1
             if next_pua > PUA_LAST:
                 raise ValueError("too many conflicting glyphs for PUA aliases")
-            cp_owner[next_pua] = face_index
+            cp_owner[next_pua] = (face_index, flip_x)
             pair_to_outcp[key] = next_pua
             pua_aliases += 1
 
@@ -294,15 +303,17 @@ def compose_chapter_font(
             sorted(pair_to_outcp.items(), key=lambda item: item[1]),
             start=1,
         ):
-            face_index, source_cp = key
+            face_index, source_cp, flip_x = key
             face = faces[face_index]
             source_name = face.cmap[source_cp]
             glyph_name = f"qd_g{glyph_index}"
             glyph_set = face.font.getGlyphSet()
-            pen = TTGlyphPen(glyph_set)
-            glyph_set[source_name].draw(pen)
-            glyphs[glyph_name] = pen.glyph()
-            horizontal_metrics[glyph_name] = tuple(face.font["hmtx"][source_name])
+            tt_pen = TTGlyphPen(glyph_set)
+            advance, lsb = face.font["hmtx"][source_name]
+            draw_pen = TransformPen(tt_pen, (-1, 0, 0, 1, advance, 0)) if flip_x else tt_pen
+            glyph_set[source_name].draw(draw_pen)
+            glyphs[glyph_name] = tt_pen.glyph()
+            horizontal_metrics[glyph_name] = (advance, lsb)
             glyph_order.append(glyph_name)
             cmap[out_cp] = glyph_name
 
@@ -362,7 +373,7 @@ def compose_chapter_font(
                             span_open = False
                         html_parts.append(_xml_escape(ch))
                         continue
-                    out_cp = pair_to_outcp[(face.index, cp)]
+                    out_cp = pair_to_outcp[(face.index, cp, run.get("flip_x") is True)]
                     if not span_open:
                         html_parts.append('<span class="qd-f0">')
                         span_open = True

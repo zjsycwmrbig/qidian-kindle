@@ -664,6 +664,7 @@ class Relay:
                                 str(x) for x in (run.get("families") or [])
                                 if str(x)
                             ],
+                            "flip_x": run.get("flip_x") is True,
                         })
                     cleaned_paras.append({
                         "index": p_idx,

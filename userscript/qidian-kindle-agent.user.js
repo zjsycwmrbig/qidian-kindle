@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.7.4
-// @description  单页请求复用极速评论引擎 + 单章复合字体与浏览器可见文本校验：真实 cmap 合并为单一 TTF，并在隐藏占位节点场景自动采用 innerText；Web Worker、两阶段预抓与实时进度条。
+// @version      0.7.6
+// @description  单页请求复用极速评论引擎 + 单章复合字体与 YWQD 混合节点解析：真实 cmap 合并为单一 TTF，捕获自定义节点文本、伪元素、顺序和变换；Web Worker、两阶段预抓与实时进度条。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
 // @supportURL   https://github.com/zjsycwmrbig/qidian-kindle/issues
@@ -837,7 +837,7 @@
           url.search = replaceQueryParam(url.search, key, probe.size);
         }
         const effectiveUrl = probe.size && old !== String(probe.size) ? url.href : rawUrl;
-        const candidate = cfg.replaySegments && probe.seg >= 0 && url.protocol === 'https:' &&
+        const candidate = cfg.replaySegments && probe.seg >= -1 && url.protocol === 'https:' &&
           params.getAll('segmentId').length === 1 && /[?&]segmentId=\d+(?:&|$)/.test(url.search)
           ? { chapter: probe.chapter, seg: probe.seg, url: url.href, size: probe.size, headers: new Headers() } : null;
         return { kind: 'segment', url: effectiveUrl, details, candidate };
@@ -1406,11 +1406,10 @@
     });
   }
   const html = () => document.documentElement.outerHTML;
-
   function findCommentBubble(seg) {
     if (seg === -1) {
       const direct = document.querySelector(
-        '[data-index="-1"], [class*="chapter-review"], [class*="chapterReview"], main h1 [class*="review"], main h1 + [class*="review"]'
+        '[data-index="0"].review, [data-index="-1"], [class*="chapter-review"], [class*="chapterReview"], main h1 [class*="review"], main h1 + [class*="review"]'
       );
       if (direct) return direct;
       const main = document.querySelector('main');
@@ -1497,12 +1496,13 @@
 
   async function clickAndCaptureComments(seg, maxPage) {
     resetCapturedIfNavigated();
-    const cached = () => (captured.reviewlists.get(seg) || []).filter(Boolean);
+    const requestSeg = Number(seg);
+    const cached = () => (captured.reviewlists.get(requestSeg) || captured.reviewlists.get(seg) || []).filter(Boolean);
     if (cached().length === 0) {
       // In replay mode, try fast template replay first before touching the DOM!
-      if (cfg.replaySegments && seg >= 0) {
+      if (cfg.replaySegments) {
         setBadge(`${cfg.modeTag} 拉评 #${seg}…`);
-        const rep = await replaySegment(seg, 'fg');
+        const rep = await replaySegment(requestSeg, 'fg');
         if (rep && rep.ok && cached().length > 0) {
           alog('info', 'cmt_ok', `seg=${seg} attempt=1 layer=replay`);
           return cached();
@@ -1537,11 +1537,11 @@
           try { curEl.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch (e) { /* noop */ }
         }
         const t0 = Date.now();
-        clickTimes.set(seg, t0);
+        clickTimes.set(requestSeg, t0);
         if (attempt === 0) {
-          res = await prefetchClick(curEl, seg, 'fg', 6500);
+          res = await prefetchClick(curEl, requestSeg, 'fg', 6500);
         } else {
-          const p = waitSeg(seg, 6500);
+          const p = waitSeg(requestSeg, 6500);
           try { curEl.click(); } catch (e) { triggerClick(curEl); }
           res = await p;
         }
@@ -1576,7 +1576,7 @@
     const template = segmentTemplate;
     const pno = Math.max(1, Number(page) || 1);
     if (!cfg.replaySegments || !origFetch || !readResponseText || !template || template.chapter !== location.pathname ||
-        seg < 0 || (pno === 1 && seg === template.seg) || template.size !== cfg.prefetchPageSize) return null;
+        seg < -1 || (pno === 1 && seg === template.seg) || template.size !== cfg.prefetchPageSize) return null;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5500);
     try {
@@ -1866,11 +1866,12 @@
           break;
         }
         const seg = segs[i];
+        const requestSeg = Number(seg);
         const ratio = (i + 1) / segs.length;
         setBadge(`${cfg.modeTag} 批量 ${i + 1}/${segs.length} (#${seg})`, false, ratio);
 
         // Reuse if already captured on this chapter URL
-        const existing = captured.reviewlists.get(seg);
+        const existing = captured.reviewlists.get(requestSeg) || captured.reviewlists.get(seg);
         if (existing && existing[0]) {
           out[String(seg)] = [existing[0]];
           okCnt++;
@@ -1879,7 +1880,7 @@
 
         const tSeg = Date.now();
         let usedReplay = false;
-        let res = cfg.replaySegments ? await replaySegment(seg, 'batch') : null;
+        let res = cfg.replaySegments ? await replaySegment(requestSeg, 'batch') : null;
         if (res && res.ok) usedReplay = true;
         if (location.pathname !== batchChapter) throw new Error('批量缓存期间章节已切换');
         if (!res) {
@@ -1891,16 +1892,16 @@
             continue;
           }
 
-          clickTimes.set(seg, tSeg);
-          res = await prefetchClick(el, seg, 'batch', 6500);
+          clickTimes.set(requestSeg, tSeg);
+          res = await prefetchClick(el, requestSeg, 'batch', 6500);
 
           // If aborted/timed out once (e.g. Qidian overlay/UI state), dismiss & retry gently once
           if ((!res || !res.ok) && (!res || !String(res.reason || '').startsWith('api_'))) {
             alog('warn', 'batch_seg_retry', `seg=${seg} ms=${Date.now() - tSeg} reason=${res ? res.reason : 'none'} ${drawerDiag()}`);
             dismissOverlays();
             await sleep(300);
-            clickTimes.set(seg, Date.now());
-            res = await prefetchClick(el, seg, 'batch_retry', 6500);
+            clickTimes.set(requestSeg, Date.now());
+            res = await prefetchClick(el, requestSeg, 'batch_retry', 6500);
           }
         }
 
@@ -2288,6 +2289,26 @@
     }
   }
 
+  function pseudoFontSize(el, pseudo) {
+    try {
+      const cs = W.getComputedStyle(el, pseudo);
+      return cs ? parseFloat(cs.fontSize) : NaN;
+    } catch (e) {
+      return NaN;
+    }
+  }
+
+  function isFlippedTransform(transform) {
+    const text = String(transform || '');
+    if (!text || text === 'none') return false;
+    const m = /^matrix\(\s*([^,]+)/.exec(text);
+    if (m) {
+      const a = Number(m[1]);
+      return Number.isFinite(a) && a < 0;
+    }
+    return /scaleX\(\s*-/i.test(text);
+  }
+
   function cssFamilies(el) {
     try {
       return String(W.getComputedStyle(el).fontFamily || '')
@@ -2299,22 +2320,22 @@
     }
   }
 
-  function appendTextRun(out, text, families) {
+  function appendTextRun(out, text, families, flipX = false) {
     if (!text) return;
-    const famKey = families.join('\n');
+    const famKey = families.join('\n') + (flipX ? '\u0001flip' : '');
     const prev = out.length > 0 ? out[out.length - 1] : null;
     if (prev && prev._famKey === famKey) {
       prev.text += text;
       return;
     }
-    out.push({ text, families: families.slice(), _famKey: famKey });
+    out.push({ text, families: families.slice(), flip_x: !!flipX, _famKey: famKey });
   }
 
-  function extractVisibleOrderedRuns(node, parentEl) {
+  function extractVisibleOrderedRuns(node, parentEl, inheritedFlip = false) {
     if (!node) return [];
     if (node.nodeType === 3) {
       const fams = parentEl ? cssFamilies(parentEl) : [];
-      return node.nodeValue ? [{ text: node.nodeValue, families: fams }] : [];
+      return node.nodeValue ? [{ text: node.nodeValue, families: fams, flip_x: inheritedFlip }] : [];
     }
     if (node.nodeType !== 1) return [];
     if (node.classList && (
@@ -2330,8 +2351,11 @@
       if (cs.width === '0px' && cs.overflow === 'hidden') return [];
     }
     const families = cssFamilies(node);
+    const localFlip = cs ? isFlippedTransform(cs.transform) : false;
+    const flipX = inheritedFlip !== localFlip;
+    const firstLetterHidden = pseudoFontSize(node, '::first-letter') === 0;
     const out = [];
-    appendTextRun(out, readPseudoContent(node, '::before'), families);
+    appendTextRun(out, readPseudoContent(node, '::before'), families, flipX);
     let children = Array.from(node.childNodes || []);
     if (cs && (cs.display === 'flex' || cs.display === 'inline-flex')) {
       const decorated = children.map((ch, idx) => {
@@ -2348,19 +2372,26 @@
     const ownSizeZero = cs ? parseFloat(cs.fontSize) === 0 : false;
     for (const ch of children) {
       if (ch.nodeType === 3) {
-        if (!ownSizeZero) appendTextRun(out, ch.nodeValue || '', families);
+        if (!ownSizeZero && !firstLetterHidden) appendTextRun(out, ch.nodeValue || '', families, flipX);
       } else if (ch.nodeType === 1) {
-        for (const run of extractVisibleOrderedRuns(ch, node)) appendTextRun(out, run.text, run.families);
+        for (const run of extractVisibleOrderedRuns(ch, node, flipX)) {
+          appendTextRun(out, run.text, run.families, run.flip_x);
+        }
       }
     }
-    appendTextRun(out, readPseudoContent(node, '::after'), families);
+    appendTextRun(out, readPseudoContent(node, '::after'), families, flipX);
     return out;
   }
 
   function normalizeParagraphRuns(runs) {
     const out = [];
     for (const run of runs || []) {
-      appendTextRun(out, String(run.text || '').replace(/[\r\n\t]+/g, ' '), run.families || []);
+      appendTextRun(
+        out,
+        String(run.text || '').replace(/[\r\n\t]+/g, ' '),
+        run.families || [],
+        run.flip_x === true,
+      );
     }
     let trimmingStart = true;
     for (const run of out) {
@@ -2590,26 +2621,27 @@
     async comments(step) {
       if (!(await waitFor(() => document.querySelector('main p')))) throw new Error('等待正文超时');
       const seg = Number(step.segment);
+      const requestSeg = seg;
       const page = Math.max(1, Number(step.page) || 1);
       if (!captured.reviewsummary && !findCommentBubble(seg)) {
         await Promise.race([waitSummary(4500), waitFor(() => findCommentBubble(seg), 4500)]);
       }
       // Fast single-page replay path (works for BOTH page=1 and page>=2!)
-      const arr = captured.reviewlists.get(seg) || [];
+      const arr = captured.reviewlists.get(requestSeg) || captured.reviewlists.get(seg) || [];
       if (arr[page - 1]) return { reviewlist: arr[page - 1] };
-      if (cfg.replaySegments && seg >= 0) {
+      if (cfg.replaySegments) {
         setBadge(`${cfg.modeTag} 拉评 #${seg} P${page}…`);
         if (segmentTemplate && segmentTemplate.chapter === location.pathname) {
-          const rep = await replaySegment(seg, page > 1 ? 'fg_page' : 'fg', page);
+          const rep = await replaySegment(requestSeg, page > 1 ? 'fg_page' : 'fg', page);
           if (rep && rep.ok && rep.json) return { reviewlist: rep.json };
         }
         // Seed template via 1 click on this segment if not seeded yet
         const el = await waitFor(() => findCommentBubble(seg), 5000);
         if (el) {
-          const seedRes = await prefetchClick(el, seg, 'fg_seed', 6500);
+          const seedRes = await prefetchClick(el, requestSeg, 'fg_seed', 6500);
           if (page === 1 && seedRes && seedRes.ok && seedRes.json) return { reviewlist: seedRes.json };
           if (page > 1 && segmentTemplate && segmentTemplate.chapter === location.pathname) {
-            const rep2 = await replaySegment(seg, 'fg_page', page);
+            const rep2 = await replaySegment(requestSeg, 'fg_page', page);
             if (rep2 && rep2.ok && rep2.json) return { reviewlist: rep2.json };
           }
         }
@@ -2775,7 +2807,7 @@
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', `v0.7.4 mode=${cfg.commentMode} simDisabled=${SIMULATE_MODE_DISABLED} timerWorker=${!!timerWorker} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
+  alog('info', 'boot', `v0.7.6 mode=${cfg.commentMode} simDisabled=${SIMULATE_MODE_DISABLED} timerWorker=${!!timerWorker} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }

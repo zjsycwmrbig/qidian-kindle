@@ -121,6 +121,26 @@ def test_composite_font_uses_pua_for_conflicting_faces():
     assert cmap[0x4E00] != cmap[PUA_FIRST]
 
 
+def test_composite_font_bakes_flipped_and_unflipped_glyphs_separately():
+    face = make_font("MirrorFace", {0x4E00: 400})
+    result = compose_chapter_font(
+        [{"family": "MirrorFace", "raw": face}],
+        [{
+            "index": 1,
+            "text": "一一",
+            "runs": [
+                {"text": "一", "families": ["MirrorFace"], "flip_x": False},
+                {"text": "一", "families": ["MirrorFace"], "flip_x": True},
+            ],
+        }],
+    )
+
+    assert result.stats["pua_aliases"] == 1
+    font = TTFont(BytesIO(result.data))
+    cmap = font.getBestCmap()
+    assert cmap[0x4E00] != cmap[PUA_FIRST]
+
+
 def test_composite_font_leaves_chars_missing_from_all_cmaps_unstyled():
     face = make_font("OnlyFace", {0x4E00: 400})
     result = compose_chapter_font(
