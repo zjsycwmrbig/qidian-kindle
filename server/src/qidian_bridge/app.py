@@ -167,6 +167,23 @@ def create_app(settings: Settings | None = None, relay: Relay | None = None) -> 
     ):
         return await rl.replies(book_id, chapter_id, root_id, segment, page, refresh=refresh)
 
+    @app.get("/fonts/{filename}")
+    async def font_file(filename: str):
+        m = re.fullmatch(r"([0-9a-f]{16})\.(woff2|woff|ttf|otf)", filename)
+        if not m:
+            return JSONResponse({"error": "bad_request", "message": "bad font filename"}, status_code=400)
+        fpath = (settings.cache_dir / "fonts" / filename) if settings.cache_dir else None
+        if not fpath or not fpath.is_file():
+            return JSONResponse({"error": "not_found", "message": "font not found"}, status_code=404)
+        ext = m.group(2)
+        mime = {
+            "woff2": "font/woff2",
+            "woff": "font/woff",
+            "ttf": "font/ttf",
+            "otf": "font/otf",
+        }.get(ext, "application/octet-stream")
+        return Response(content=fpath.read_bytes(), media_type=mime)
+
     @app.get("/books/{book_id}/cover")
     async def cover(book_id: str):
         if not re.fullmatch(r"\d{1,20}", book_id):

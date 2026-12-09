@@ -87,7 +87,7 @@ function Qidian:onReaderReady()
         Patches.registerCommentHold(self.ui)
         -- Always sync current/progress to the actual opened chapter file (e.g. if opened via History).
         local file = self.ui.document and self.ui.document.file or ""
-        local bid, cid = file:match("/chapters/([^/]+)/([^/]+)%.html$")
+        local bid, cid = file:match("/chapters/([^/]+)/([^/]+)%.%a+$")
         if bid and cid then
             local _hp, meta = require("qidian.cache").getChapter(bid, cid)
             if meta then

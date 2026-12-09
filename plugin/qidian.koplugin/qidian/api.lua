@@ -122,9 +122,23 @@ function Api.toc(book_id, refresh)
     return doRequest(Config:getServer(), Config:getToken(), "GET",
         withRefresh("/books/" .. tostring(book_id) .. "/toc", refresh))
 end
+local function ensureChapterFonts(ch)
+    if type(ch) ~= "table" or type(ch.fonts) ~= "table" or #ch.fonts == 0 then return end
+    local Cache = require("qidian.cache")
+    for _i, f in ipairs(ch.fonts) do
+        if type(f) == "table" and type(f.file) == "string" and f.file ~= "" then
+            if not Cache.hasFont(f.file) then
+                Api.downloadFont(f.file, Cache.fontPath(f.file))
+            end
+        end
+    end
+end
+
 function Api.chapter(book_id, cid, refresh)
-    return doRequest(Config:getServer(), Config:getToken(), "GET",
+    local data, err, code = doRequest(Config:getServer(), Config:getToken(), "GET",
         withRefresh("/books/" .. tostring(book_id) .. "/chapters/" .. tostring(cid), refresh))
+    if data then ensureChapterFonts(data) end
+    return data, err, code
 end
 function Api.comments(book_id, cid, segment, page, refresh)
     local p = string.format("/books/%s/chapters/%s/comments?segment=%d&page=%d",
@@ -152,11 +166,45 @@ function Api.batchDelete(task_id)
 end
 function Api.batchPull(book_id, chapter_ids)
     local body = JSON.encode({ book_id = tostring(book_id), chapter_ids = chapter_ids })
-    return doRequest(Config:getServer(), Config:getToken(), "POST", "/batch/pull", body, 30)
+    local data, err, code = doRequest(Config:getServer(), Config:getToken(), "POST", "/batch/pull", body, 30)
+    if data and type(data.chapters) == "table" then
+        for _i, ch in ipairs(data.chapters) do ensureChapterFonts(ch) end
+    end
+    return data, err, code
 end
 function Api.syncReading(book_id, chapter_id)
     local body = JSON.encode({ book_id = tostring(book_id), chapter_id = tostring(chapter_id) })
     return doRequest(Config:getServer(), Config:getToken(), "POST", "/reading/sync", body, 4)
+end
+
+function Api.downloadFont(filename, dest_path)
+    local server = Config:getServer()
+    local tok = Config:getToken()
+    local headers = {}
+    if tok and tok ~= "" then headers["X-Token"] = tok end
+    local sink = {}
+    socketutil:set_timeout(20, 20)
+    local ok, code = pcall(function()
+        local _, c = http.request{
+            url = server .. "/fonts/" .. tostring(filename),
+            method = "GET",
+            headers = headers,
+            sink = socketutil.table_sink(sink),
+        }
+        return c
+    end)
+    socketutil:reset_timeout()
+    if not ok or code ~= 200 then return false end
+    local body = table.concat(sink)
+    if #body < 256 then return false end
+    local tmp = dest_path .. ".tmp"
+    local f = io.open(tmp, "wb")
+    if not f then return false end
+    f:write(body)
+    f:close()
+    os.remove(dest_path)
+    os.rename(tmp, dest_path)
+    return true
 end
 
 function Api.downloadCover(book_id, dest_path)

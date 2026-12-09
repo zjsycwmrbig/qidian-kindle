@@ -56,7 +56,29 @@ def parse_chapter(doc_html: str) -> dict[str, Any]:
                 count = 0
             text = _text(s)
         else:
-            index, count, text = i, 0, _text(p)
+            idx = p.get("data-index")
+            try:
+                index = int(idx) if idx is not None else i
+            except ValueError:
+                index = i
+            try:
+                count = int(p.get("data-count") or 0)
+            except ValueError:
+                count = 0
+            # Exclude embedded review-count badge spans inside <p class="content-text">
+            parts = []
+            if p.text:
+                parts.append(p.text)
+            for child in p:
+                cls = child.get("class") or ""
+                if "review" in cls.split():
+                    if child.tail:
+                        parts.append(child.tail)
+                    continue
+                parts.append(child.text_content())
+                if child.tail:
+                    parts.append(child.tail)
+            text = re.sub(r"\s+", " ", "".join(parts)).strip()
         if text:
             paragraphs.append({"index": index, "text": text, "review_count": count})
     body = root.text_content()
@@ -76,6 +98,82 @@ def parse_chapter(doc_html: str) -> dict[str, Any]:
         "prev_chapter_id": prev_id,
         "next_chapter_id": next_id,
     }
+
+
+def parse_unicode_range(spec: str) -> list[tuple[int, int]]:
+    """Parse CSS unicode-range (e.g. 'U+4E00-9FA5, U+3400-4DB5') into inclusive (lo, hi) tuples."""
+    ranges: list[tuple[int, int]] = []
+    for part in str(spec or "").split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        m = re.fullmatch(r"U\+([0-9A-Fa-f?]+)(?:-([0-9A-Fa-f]+))?", tok)
+        if not m:
+            continue
+        start_s, end_s = m.group(1), m.group(2)
+        if "?" in start_s:
+            lo = int(start_s.replace("?", "0"), 16)
+            hi = int(start_s.replace("?", "F"), 16)
+            ranges.append((lo, hi))
+        elif end_s:
+            ranges.append((int(start_s, 16), int(end_s, 16)))
+        else:
+            v = int(start_s, 16)
+            ranges.append((v, v))
+    return ranges
+
+
+def _xml_escape(s: str) -> str:
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def wrap_paragraph_with_font_spans(text: str, fonts: list[dict[str, Any]]) -> str:
+    """Wrap runs of characters matching each chapter font's unicode-range in <span class="qd-f{i}">.
+
+    CREngine ignores CSS `unicode-range` and does not fall through multi-family embedded font
+    lists per glyph, so tagging each character run with its explicit font class ensures every
+    obfuscated glyph binds to the exact @font-face font while punctuation & badges keep the
+    reader's normal font.
+    """
+    if not text:
+        return ""
+    if not fonts:
+        return _xml_escape(text)
+    default_cjk = [(0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xE000, 0xFAFF)]
+    compiled: list[tuple[int, list[tuple[int, int]]]] = []
+    for idx, f in enumerate(fonts):
+        ur = parse_unicode_range(f.get("unicode_range") or "")
+        compiled.append((idx, ur if ur else default_cjk))
+
+    def match_font(cp: int) -> int | None:
+        for idx, rngs in compiled:
+            for lo, hi in rngs:
+                if lo <= cp <= hi:
+                    return idx
+        return None
+
+    parts: list[str] = []
+    cur_idx: int | None = None
+    buf: list[str] = []
+
+    def flush() -> None:
+        if not buf:
+            return
+        escaped = _xml_escape("".join(buf))
+        if cur_idx is None:
+            parts.append(escaped)
+        else:
+            parts.append(f'<span class="qd-f{cur_idx}">{escaped}</span>')
+        buf.clear()
+
+    for ch in text:
+        idx = match_font(ord(ch))
+        if idx != cur_idx:
+            flush()
+            cur_idx = idx
+        buf.append(ch)
+    flush()
+    return "".join(parts)
 
 
 def parse_toc(doc_html: str) -> dict[str, Any]:

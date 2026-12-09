@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.7.1
-// @description  单页请求复用极速评论引擎 + 章节动态加密字体透传采集：支持捕获 FontFace / CSSOM 字体与样式规则，Web Worker 定时器、两阶段预抓、非阻塞批量入库、右下角实时进度条。
+// @version      0.7.2
+// @description  单页请求复用极速评论引擎 + 章节动态加密字体透传：捕获 FontFace/CSSOM 字体与 unicode-range、浏览器布局展平、Web Worker 定时器、两阶段预抓、非阻塞批量入库、右下角实时进度条。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
 // @supportURL   https://github.com/zjsycwmrbig/qidian-kindle/issues
@@ -2261,95 +2261,167 @@
     return null;
   }
 
-  function snapshotComputedStyle(el, label) {
-    if (!el) return null;
-    try {
-      const cs = W.getComputedStyle(el);
-      const b = W.getComputedStyle(el, '::before');
-      const a = W.getComputedStyle(el, '::after');
-      return {
-        label,
-        tag: (el.tagName || '').toLowerCase(),
-        cls: String(el.className || '').slice(0, 120),
-        fontFamily: cs.fontFamily,
-        fontSize: cs.fontSize,
-        display: cs.display,
-        flexDirection: cs.flexDirection,
-        order: cs.order,
-        transform: cs.transform,
-        direction: cs.direction,
-        unicodeBidi: cs.unicodeBidi,
-        visibility: cs.visibility,
-        before: b && b.content && b.content !== 'none' ? b.content : '',
-        after: a && a.content && a.content !== 'none' ? a.content : '',
-      };
-    } catch (e) {
-      return null;
+  function unquoteCssContent(raw) {
+    const s = String(raw || '').trim();
+    if (!s || s === 'none' || s === 'normal' || s === '""' || s === "''") return '';
+    if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+      const inner = s.slice(1, -1);
+      return inner.replace(/\\([0-9a-fA-F]{1,6})\s?|\\(.)/g, (_, hex, ch) => {
+        if (hex) {
+          try { return String.fromCodePoint(parseInt(hex, 16)); } catch (e) { return ''; }
+        }
+        return ch || '';
+      });
     }
+    return '';
+  }
+
+  function readPseudoContent(el, pseudo) {
+    try {
+      const cs = W.getComputedStyle(el, pseudo);
+      if (!cs) return '';
+      if (cs.display === 'none' || cs.visibility === 'hidden') return '';
+      if (parseFloat(cs.opacity) === 0 || parseFloat(cs.fontSize) === 0) return '';
+      return unquoteCssContent(cs.content);
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function extractVisibleOrderedText(node) {
+    if (!node) return '';
+    if (node.nodeType === 3) return node.nodeValue || '';
+    if (node.nodeType !== 1) return '';
+    if (node.classList && (
+      node.classList.contains('review')
+      || node.classList.contains('review-icon')
+      || node.classList.contains('review-count')
+    )) return '';
+    let cs;
+    try { cs = W.getComputedStyle(node); } catch (e) { cs = null; }
+    if (cs) {
+      if (cs.display === 'none' || cs.visibility === 'hidden') return '';
+      if (parseFloat(cs.opacity) === 0) return '';
+      if (cs.width === '0px' && cs.overflow === 'hidden') return '';
+    }
+    const ownSizeZero = cs ? parseFloat(cs.fontSize) === 0 : false;
+    let out = readPseudoContent(node, '::before');
+    let children = Array.from(node.childNodes || []);
+    if (cs && (cs.display === 'flex' || cs.display === 'inline-flex')) {
+      const decorated = children.map((ch, idx) => {
+        let ord = 0;
+        if (ch.nodeType === 1) {
+          try { ord = Number(W.getComputedStyle(ch).order) || 0; } catch (e) { ord = 0; }
+        }
+        return { ch, idx, ord };
+      });
+      decorated.sort((a, b) => (a.ord - b.ord) || (a.idx - b.idx));
+      if (cs.flexDirection === 'row-reverse') decorated.reverse();
+      children = decorated.map((x) => x.ch);
+    }
+    for (const ch of children) {
+      if (ch.nodeType === 3) {
+        if (!ownSizeZero) out += (ch.nodeValue || '');
+      } else if (ch.nodeType === 1) {
+        out += extractVisibleOrderedText(ch);
+      }
+    }
+    out += readPseudoContent(node, '::after');
+    return out;
+  }
+
+  function extractEncryptedParagraphs(mainEl) {
+    if (!mainEl) return [];
+    const out = [];
+    const ps = mainEl.querySelectorAll('p');
+    let i = 0;
+    for (const p of ps) {
+      i++;
+      const span = p.querySelector('.content-text');
+      const idxRaw = p.getAttribute('data-index') ?? (span && span.getAttribute('data-index'));
+      const cntRaw = p.getAttribute('data-count') ?? (span && span.getAttribute('data-count'));
+      const index = (idxRaw !== null && idxRaw !== '' && Number.isFinite(Number(idxRaw))) ? Number(idxRaw) : i;
+      const reviewCount = (cntRaw !== null && cntRaw !== '' && Number.isFinite(Number(cntRaw))) ? Number(cntRaw) : 0;
+      const target = (span && span.tagName !== 'P') ? span : p;
+      const raw = extractVisibleOrderedText(target);
+      const text = raw.replace(/[\r\n\t]+/g, ' ').replace(/^[\s\u3000]+|[\s\u3000]+$/g, '');
+      if (text) out.push({ index, text, review_count: reviewCount });
+    }
+    return out;
   }
 
   async function collectChapterFontAssets(mainEl) {
     const t0 = Date.now();
-    const fontByFamily = new Map(); // family -> { family, bytes, src, descriptors, from }
+    const fontByFamily = new Map(); // family -> { family, bytes, src, unicodeRange, from }
     for (const f of capturedFonts) {
-      if (f && f.family) fontByFamily.set(f.family, { ...f, from: 'FontFace' });
+      if (f && f.family) {
+        fontByFamily.set(f.family, {
+          ...f,
+          unicodeRange: String((f.descriptors && f.descriptors.unicodeRange) || ''),
+          from: 'FontFace',
+        });
+      }
+    }
+
+    // Determine font-family priority order actually applied to <main> and its <p> elements
+    const usedFamilies = [];
+    const addFamilyList = (ffStr) => {
+      for (const part of String(ffStr || '').split(',')) {
+        const fam = cleanFontFamily(part);
+        if (fam && !usedFamilies.includes(fam)) usedFamilies.push(fam);
+      }
+    };
+    if (mainEl) {
+      try { addFamilyList(W.getComputedStyle(mainEl).fontFamily); } catch (e) { /* noop */ }
+      try {
+        for (const p of Array.from(mainEl.querySelectorAll('p')).slice(0, 3)) {
+          addFamilyList(W.getComputedStyle(p).fontFamily);
+        }
+      } catch (e) { /* noop */ }
     }
 
     const sheets = [];
     try { for (const s of Array.from(document.styleSheets || [])) sheets.push({ sheet: s, kind: 'styleSheet' }); } catch (e) { /* noop */ }
     try { for (const s of Array.from(document.adoptedStyleSheets || [])) sheets.push({ sheet: s, kind: 'adopted' }); } catch (e) { /* noop */ }
 
-    const inaccessibleSheets = [];
-    const fontFaceRules = [];
-    const sheetRuleDump = [];
     for (const { sheet, kind } of sheets) {
       let rules;
-      try {
-        rules = sheet.cssRules;
-      } catch (e) {
-        if (sheet && sheet.href) inaccessibleSheets.push(sheet.href);
-        continue;
-      }
+      try { rules = sheet.cssRules; } catch (e) { continue; }
       if (!rules) continue;
-      const texts = [];
-      let hasInteresting = false;
       for (const r of Array.from(rules)) {
         const txt = String(r.cssText || '');
-        if (!txt) continue;
-        if (r.type === 5 || /^@font-face\b/i.test(txt)) {
-          fontFaceRules.push(txt);
-          hasInteresting = true;
-          const fm = /font-family\s*:\s*([^;]+)/i.exec(txt);
-          const fam = fm ? cleanFontFamily(fm[1]) : '';
-          if (fam && !fontByFamily.has(fam)) {
-            fontByFamily.set(fam, { family: fam, bytes: null, src: txt, descriptors: {}, from: kind });
-          }
+        if (!txt || (r.type !== 5 && !/^@font-face\b/i.test(txt))) continue;
+        const fm = /font-family\s*:\s*([^;]+)/i.exec(txt);
+        const fam = fm ? cleanFontFamily(fm[1]) : '';
+        if (!fam) continue;
+        const urm = /unicode-range\s*:\s*([^;]+)/i.exec(txt);
+        const ur = urm ? urm[1].trim() : '';
+        const existing = fontByFamily.get(fam);
+        if (existing) {
+          if (ur && !existing.unicodeRange) existing.unicodeRange = ur;
+          if (!existing.src) existing.src = txt;
+        } else {
+          fontByFamily.set(fam, { family: fam, bytes: null, src: txt, unicodeRange: ur, from: kind });
         }
-        if (/r-font-encrypt|\.sy-\d|\bsamp\b|::before|::after|\by[a-z0-9]{2,}\b|\.p0\b/i.test(txt)) {
-          hasInteresting = true;
-        }
-        texts.push(txt);
-      }
-      if (hasInteresting) {
-        sheetRuleDump.push({
-          kind,
-          href: sheet.href || '',
-          total: texts.length,
-          rules: texts.length <= 250
-            ? texts
-            : texts.filter((t) => /^@font-face|r-font-encrypt|\.sy-|\bsamp\b|\by[a-z0-9]{2,}\b|\.p\d+\b|font-family|order\s*:|flex|transform|::before|::after/i.test(t)).slice(0, 250),
-        });
       }
     }
 
-    // Resolve all font bytes
+    // Order & filter to families actively used on <main>, falling back to captured non-trivial fonts
+    const orderedKeys = usedFamilies.filter((fam) => fontByFamily.has(fam));
+    if (orderedKeys.length === 0) {
+      for (const [fam, info] of fontByFamily.entries()) {
+        if ((info.bytes && info.bytes.byteLength > 1024) || info.unicodeRange) orderedKeys.push(fam);
+      }
+    }
+
     const fonts = [];
-    for (const [fam, info] of fontByFamily.entries()) {
+    for (const fam of orderedKeys) {
+      const info = fontByFamily.get(fam);
+      if (!info) continue;
       let bytes = info.bytes;
       let chosenUrl = '';
       if (!bytes && info.src) {
         const urls = extractCssUrls(info.src);
-        // Prefer ttf/otf/woff2/woff over eot/svg
         urls.sort((a, b) => {
           const score = (u) => /ttf|otf/i.test(u) ? 0 : (/woff2/i.test(u) ? 1 : (/woff/i.test(u) ? 2 : (/^data:|^blob:/i.test(u) ? 1 : 5)));
           return score(a) - score(b);
@@ -2370,70 +2442,20 @@
           format,
           bytes: bytes.byteLength,
           b64: bytesToBase64(bytes),
+          unicode_range: info.unicodeRange || '',
           from: info.from,
-          src_hint: chosenUrl || (info.src || '').slice(0, 120),
-        });
-      } else {
-        fonts.push({
-          family: fam,
-          format: 'missing',
-          bytes: 0,
-          b64: '',
-          from: info.from,
-          src_hint: (info.src || '').slice(0, 180),
         });
       }
     }
 
-    const docFonts = [];
-    try {
-      for (const f of Array.from(document.fonts || [])) {
-        docFonts.push({ family: cleanFontFamily(f.family), status: f.status, weight: f.weight, style: f.style });
-      }
-    } catch (e) { /* noop */ }
-
-    const computedDiag = [];
-    if (mainEl) {
-      const sMain = snapshotComputedStyle(mainEl, 'main');
-      if (sMain) computedDiag.push(sMain);
-      const ps = Array.from(mainEl.querySelectorAll('p')).slice(0, 3);
-      ps.forEach((p, idx) => {
-        const sp = snapshotComputedStyle(p, `p[${idx}]`);
-        if (sp) computedDiag.push(sp);
-      });
-      const firstY = mainEl.querySelector('y');
-      if (firstY) { const sy = snapshotComputedStyle(firstY, 'y'); if (sy) computedDiag.push(sy); }
-      const firstSamp = mainEl.querySelector('samp');
-      if (firstSamp) { const ss = snapshotComputedStyle(firstSamp, 'samp'); if (ss) computedDiag.push(ss); }
-      const p0FirstChild = mainEl.querySelector('p > *:not(span):not(y):not(samp)');
-      if (p0FirstChild) { const sc = snapshotComputedStyle(p0FirstChild, 'custom_child'); if (sc) computedDiag.push(sc); }
-    }
-
-    // Flatten relevant CSS rules (excluding @font-face which bridge/Kindle rewrites to local font files)
-    const cssRules = [];
-    const famNames = fonts.map((f) => f.family).filter(Boolean);
-    for (const dump of sheetRuleDump) {
-      for (const r of dump.rules) {
-        if (/^@font-face\b/i.test(r)) continue;
-        const hitsFam = famNames.some((fn) => r.includes(fn));
-        if (hitsFam || /r-font-encrypt|\.sy-|\bsamp\b|\by[a-z0-9]{2,}\b|\.p0\b/i.test(r) || dump.total <= 60) {
-          cssRules.push(r);
-        }
-      }
-    }
-
+    const paragraphs = extractEncryptedParagraphs(mainEl);
     const res = {
-      encrypted: true,
+      encrypted: fonts.length > 0,
       fonts,
-      css_rules: cssRules.slice(0, 300),
-      font_face_rules: fontFaceRules.slice(0, 12),
-      doc_fonts: docFonts.slice(0, 20),
-      computed_diag: computedDiag,
-      inaccessible_sheets: inaccessibleSheets.slice(0, 10),
-      sheet_counts: sheetRuleDump.map((d) => ({ kind: d.kind, total: d.total, kept: d.rules.length, href: d.href.slice(0, 80) })),
+      paragraphs,
       ms: Date.now() - t0,
     };
-    alog('info', 'font_collect', `fonts=${fonts.map((f) => `${f.family}:${f.format}:${f.bytes}B`).join(',')} css=${res.css_rules.length} docFonts=${docFonts.length} ms=${res.ms}`, true);
+    alog('info', 'font_collect', `fonts=${fonts.map((f) => `${f.family}:${f.format}:${f.bytes}B[${f.unicode_range || '*'}]`).join(',')} paras=${paragraphs.length} ms=${res.ms}`, true);
     return res;
   }
 
@@ -2682,7 +2704,7 @@
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', `v0.7.1 mode=${cfg.commentMode} simDisabled=${SIMULATE_MODE_DISABLED} timerWorker=${!!timerWorker} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
+  alog('info', 'boot', `v0.7.2 mode=${cfg.commentMode} simDisabled=${SIMULATE_MODE_DISABLED} timerWorker=${!!timerWorker} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }

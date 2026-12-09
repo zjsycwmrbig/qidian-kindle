@@ -11,6 +11,8 @@ Each open Qidian browser tab registers a `worker_id` and long-polls `/agent/job`
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import logging
 import random
@@ -570,8 +572,68 @@ class Relay:
         if detail:
             log.info("agent status jid=%s wid=%s state=%s detail=%s", job_id, wid, state, detail)
 
+    def _save_font_bytes(self, raw: bytes, fmt: str) -> str:
+        ext = fmt.lower() if fmt.lower() in ("woff2", "woff", "ttf", "otf") else "woff2"
+        sha = hashlib.sha256(raw).hexdigest()[:16]
+        fname = f"{sha}.{ext}"
+        if self.s.cache_dir:
+            fdir = self.s.cache_dir / "fonts"
+            fdir.mkdir(parents=True, exist_ok=True)
+            fpath = fdir / fname
+            if not fpath.is_file() or fpath.stat().st_size != len(raw):
+                fpath.write_bytes(raw)
+        return fname
+
     def _process_chapter_payload(self, book_id: str, chapter_id: str, p: dict[str, Any]) -> tuple[dict[str, Any], int, int]:
         ch = parsers.parse_chapter(p["html"])
+        fa = p.get("font_assets")
+        fonts_meta: list[dict[str, Any]] = []
+        if isinstance(fa, dict) and fa.get("fonts"):
+            for f in fa.get("fonts") or []:
+                b64 = f.get("b64") or ""
+                fam = str(f.get("family") or "").strip()
+                fmt = str(f.get("format") or "woff2").lower()
+                if not b64 or not fam or fmt not in ("woff2", "woff", "ttf", "otf"):
+                    continue
+                try:
+                    raw = base64.b64decode(b64)
+                except Exception:  # noqa: BLE001
+                    continue
+                if len(raw) < 256:
+                    continue
+                fname = self._save_font_bytes(raw, fmt)
+                fonts_meta.append({
+                    "family": fam,
+                    "file": fname,
+                    "format": fmt,
+                    "unicode_range": str(f.get("unicode_range") or ""),
+                })
+            # Prefer browser-laid-out visible/ordered paragraphs (resolves CSS flex order, ::before/::after, font-size:0)
+            fa_paras = fa.get("paragraphs")
+            if fonts_meta and isinstance(fa_paras, list) and len(fa_paras) > 0:
+                cleaned_paras: list[dict[str, Any]] = []
+                for idx_i, fp in enumerate(fa_paras, start=1):
+                    if not isinstance(fp, dict):
+                        continue
+                    txt = str(fp.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    try:
+                        p_idx = int(fp.get("index")) if fp.get("index") is not None else idx_i
+                    except (TypeError, ValueError):
+                        p_idx = idx_i
+                    try:
+                        p_cnt = int(fp.get("review_count") or 0)
+                    except (TypeError, ValueError):
+                        p_cnt = 0
+                    cleaned_paras.append({"index": p_idx, "text": txt, "review_count": p_cnt})
+                if cleaned_paras:
+                    ch["paragraphs"] = cleaned_paras
+            if fonts_meta:
+                log.info("chapter_fonts ch=%s/%s fonts=%s paras=%d",
+                         book_id, chapter_id,
+                         [(x["family"], x["file"], x["unicode_range"]) for x in fonts_meta],
+                         len(ch["paragraphs"]))
         if ch["locked"] and len(ch["paragraphs"]) < 10:
             raise Locked("该章节未订阅")
         if not ch["paragraphs"]:
@@ -585,14 +647,20 @@ class Relay:
                 para["is_hot"] = info["is_hot"]
             else:
                 para["is_hot"] = False
+            if fonts_meta:
+                para["html"] = parsers.wrap_paragraph_with_font_spans(para["text"], fonts_meta)
         chap_info = smap.get(-1, {})
         total = ((summary or {}).get("data") or {}).get("total") or sum(v["count"] for v in smap.values())
-        ch_obj = self._store(("ch", book_id, chapter_id), {
+        ch_record: dict[str, Any] = {
             "book_id": book_id, "chapter_id": chapter_id, "title": ch["title"],
             "prev_chapter_id": ch["prev_chapter_id"], "next_chapter_id": ch["next_chapter_id"],
             "paragraphs": ch["paragraphs"], "total_reviews": int(total or 0),
             "chap_is_hot": bool(chap_info.get("is_hot")),
-        })
+        }
+        if fonts_meta:
+            ch_record["encrypted"] = True
+            ch_record["fonts"] = fonts_meta
+        ch_obj = self._store(("ch", book_id, chapter_id), ch_record)
         # Also store any bundled comments returned by the tab!
         raw_cmts = p.get("comments") or {}
         cmt_saved = 0

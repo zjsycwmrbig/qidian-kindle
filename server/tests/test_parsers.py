@@ -65,3 +65,25 @@ def test_reviews():
 
 def test_jsonp():
     assert parsers.parse_jsonp('jQuery123({"code":0,"data":{"a":1}});')["data"]["a"] == 1
+
+
+def test_parse_chapter_strips_p_review_badge():
+    html = (
+        '<main class="r-font-encrypt"><h1>第一章<span>10</span></h1>'
+        '<p class="content-text" data-index="2" data-count="56">正文内容。<span class="review">'
+        '<span class="review-count">56</span></span></p></main>'
+    )
+    ch = parsers.parse_chapter(html)
+    assert ch["title"] == "第一章"
+    assert ch["paragraphs"] == [{"index": 2, "text": "正文内容。", "review_count": 56}]
+
+
+def test_unicode_range_and_font_spans():
+    rng = parsers.parse_unicode_range("U+4E00-9FA5, U+34??")
+    assert rng == [(0x4E00, 0x9FA5), (0x3400, 0x34FF)]
+    fonts = [
+        {"family": "F1", "file": "a.woff2", "format": "woff2", "unicode_range": "U+4E00-9FA5"},
+        {"family": "F2", "file": "b.ttf", "format": "ttf", "unicode_range": "U+3400-4DB5"},
+    ]
+    out = parsers.wrap_paragraph_with_font_spans("斜泊䈣审，A<B>", fonts)
+    assert out == '<span class="qd-f0">斜泊</span><span class="qd-f1">䈣</span><span class="qd-f0">审</span>，A&lt;B&gt;'

@@ -2,6 +2,7 @@
 local DataStorage = require("datastorage")
 local lfs = require("libs/libkoreader-lfs")
 local Async = require("qidian.async")
+local Epub = require("qidian.epub")
 
 local Cache = {}
 
@@ -78,6 +79,23 @@ function Cache.chapterHtmlPath(book_id, cid)
     return bookChapterDir(book_id) .. "/" .. tostring(cid) .. ".html"
 end
 
+function Cache.chapterXhtmlPath(book_id, cid)
+    return bookChapterDir(book_id) .. "/" .. tostring(cid) .. ".xhtml"
+end
+
+function Cache.chapterEpubPath(book_id, cid)
+    return bookChapterDir(book_id) .. "/" .. tostring(cid) .. ".epub"
+end
+
+function Cache.fontPath(filename)
+    return ensureDir(Cache.root() .. "/fonts") .. "/" .. tostring(filename)
+end
+
+function Cache.hasFont(filename)
+    local a = lfs.attributes(Cache.fontPath(filename))
+    return a ~= nil and a.mode == "file" and (a.size or 0) > 256
+end
+
 local function chapterMetaPath(book_id, cid)
     return bookChapterDir(book_id) .. "/" .. tostring(cid) .. ".meta.lua"
 end
@@ -87,30 +105,72 @@ function Cache.chapterSet(book_id)
     local dir = Cache.root() .. "/chapters/" .. tostring(book_id)
     if lfs.attributes(dir, "mode") ~= "directory" then return set end
     for fname in lfs.dir(dir) do
-        local cid = fname:match("^(.+)%.html$")
+        local cid = fname:match("^(.+)%.html$") or fname:match("^(.+)%.epub$")
         if cid then set[cid] = true end
     end
     return set
 end
 
 function Cache.getChapter(book_id, cid)
-    local hp = Cache.chapterHtmlPath(book_id, cid)
-    if lfs.attributes(hp, "mode") ~= "file" then return nil end
     local meta = readLua(chapterMetaPath(book_id, cid))
     if not meta then return nil end
-    return hp, meta
+    if meta.is_epub then
+        local ep = Cache.chapterEpubPath(book_id, cid)
+        if lfs.attributes(ep, "mode") == "file" then return ep, meta end
+    end
+    local hp = Cache.chapterHtmlPath(book_id, cid)
+    if lfs.attributes(hp, "mode") == "file" then return hp, meta end
+    local ep = Cache.chapterEpubPath(book_id, cid)
+    if lfs.attributes(ep, "mode") == "file" then return ep, meta end
+    return nil
+end
+
+function Cache.repackChapterEpub(book_id, cid, xhtml, meta)
+    local ep = Cache.chapterEpubPath(book_id, cid)
+    local font_items = {}
+    for _i, f in ipairs(meta and meta.fonts or {}) do
+        if type(f) == "table" and f.file then
+            font_items[#font_items + 1] = {
+                file = f.file,
+                path = Cache.fontPath(f.file),
+                format = f.format,
+            }
+        end
+    end
+    local ok, err = Epub.write(ep, meta and meta.title or "", xhtml, font_items)
+    if not ok then return nil, "写入章节 EPUB 失败: " .. tostring(err) end
+    return ep
 end
 
 function Cache.saveChapter(book_id, cid, html, meta)
-    local hp = Cache.chapterHtmlPath(book_id, cid)
-    local f, err = io.open(hp, "w")
-    if not f then return nil, "写入缓存失败: " .. tostring(err) end
-    f:write(html)
-    f:close()
+    local has_fonts = type(meta.fonts) == "table" and #meta.fonts > 0
+    local out_path
+    if has_fonts then
+        local xp = Cache.chapterXhtmlPath(book_id, cid)
+        local f, err = io.open(xp, "w")
+        if not f then return nil, "写入缓存失败: " .. tostring(err) end
+        f:write(html)
+        f:close()
+        local ep, eerr = Cache.repackChapterEpub(book_id, cid, html, meta)
+        if not ep then return nil, eerr end
+        meta.is_epub = true
+        os.remove(Cache.chapterHtmlPath(book_id, cid))
+        out_path = ep
+    else
+        local hp = Cache.chapterHtmlPath(book_id, cid)
+        local f, err = io.open(hp, "w")
+        if not f then return nil, "写入缓存失败: " .. tostring(err) end
+        f:write(html)
+        f:close()
+        meta.is_epub = nil
+        os.remove(Cache.chapterEpubPath(book_id, cid))
+        os.remove(Cache.chapterXhtmlPath(book_id, cid))
+        out_path = hp
+    end
     meta.updated_at = os.time()
     local ok, merr = writeLua(chapterMetaPath(book_id, cid), meta)
     if not ok then return nil, "写入元数据失败: " .. tostring(merr) end
-    return hp, meta
+    return out_path, meta
 end
 
 -- ---- covers
@@ -347,7 +407,7 @@ function Cache.stats()
                             local a = lfs.attributes(bdir .. "/" .. fname)
                             if a and a.mode == "file" then
                                 bytes = bytes + (a.size or 0)
-                                if fname:match("%.html$") then cnt = cnt + 1 end
+                                if fname:match("%.html$") or fname:match("%.epub$") then cnt = cnt + 1 end
                             end
                         end
                     end
@@ -428,7 +488,7 @@ function Cache.bookChapters(book_id)
     local bdir = Cache.root() .. "/chapters/" .. bid
     if lfs.attributes(bdir, "mode") == "directory" then
         for fname in lfs.dir(bdir) do
-            local cid = fname:match("^(.+)%.html$")
+            local cid = fname:match("^(.+)%.html$") or fname:match("^(.+)%.epub$")
             if cid then
                 local a = lfs.attributes(bdir .. "/" .. fname)
                 local meta = readLua(bdir .. "/" .. cid .. ".meta.lua")
@@ -469,6 +529,8 @@ end
 function Cache.clearChapter(book_id, cid)
     local bid, c = tostring(book_id), tostring(cid)
     os.remove(Cache.root() .. "/chapters/" .. bid .. "/" .. c .. ".html")
+    os.remove(Cache.root() .. "/chapters/" .. bid .. "/" .. c .. ".epub")
+    os.remove(Cache.root() .. "/chapters/" .. bid .. "/" .. c .. ".xhtml")
     os.remove(Cache.root() .. "/chapters/" .. bid .. "/" .. c .. ".meta.lua")
     os.remove(Cache.root() .. "/comments/" .. bid .. "/" .. c .. ".lua")
 end

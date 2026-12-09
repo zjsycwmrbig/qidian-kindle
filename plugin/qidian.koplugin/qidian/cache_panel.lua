@@ -56,7 +56,7 @@ local function resolveStartChapterId(book, explicit_cid)
     local ok_r, ReaderUI = pcall(require, "apps/reader/readerui")
     if ok_r and ReaderUI and ReaderUI.instance and ReaderUI.instance.document then
         local file = ReaderUI.instance.document.file or ""
-        local fbid, fcid = file:match("/chapters/([^/]+)/([^/]+)%.html$")
+        local fbid, fcid = file:match("/chapters/([^/]+)/([^/]+)%.%a+$")
         if fbid == bid and fcid and fcid ~= "" then
             return tostring(fcid)
         end

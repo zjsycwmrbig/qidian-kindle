@@ -104,10 +104,33 @@ local function commentLinkHtml(seg, count, state)
         cls, tonumber(seg) or -1, label)
 end
 
--- Build chapter HTML with inline comment tags at the end of chapter title and commented paragraphs.
+local FONT_CSS_FORMAT = {
+    woff2 = "woff2",
+    woff = "woff",
+    ttf = "truetype",
+    otf = "opentype",
+}
+
+-- Build chapter HTML (or XHTML for font-encrypted EPUB chapters) with inline comment tags.
 -- Uncached tags have a dashed border; cached tags have a solid border (no dark background fill).
 local function buildHtml(ch, book_id)
+    local fonts = type(ch.fonts) == "table" and ch.fonts or {}
+    local is_epub = #fonts > 0
+    local font_css_parts = {}
+    for i, f in ipairs(fonts) do
+        if type(f) == "table" and f.family and f.file then
+            local fam = tostring(f.family):gsub('"', "")
+            local fmt = FONT_CSS_FORMAT[f.format] or "truetype"
+            font_css_parts[#font_css_parts + 1] = string.format(
+                '@font-face{font-family:"%s";src:url("%s") format("%s");}',
+                fam, tostring(f.file), fmt)
+            font_css_parts[#font_css_parts + 1] = string.format(
+                '.qd-f%d{font-family:"%s";}',
+                i - 1, fam)
+        end
+    end
     local css = '<style>'
+        .. table.concat(font_css_parts)
         .. 'h2{font-size:1.25em;margin:0 0 0.6em 0;}'
         .. 'p{text-indent:2em;margin:0.45em 0;}'
         .. commentTagCssRule()
@@ -120,21 +143,33 @@ local function buildHtml(ch, book_id)
     end
     local total = tonumber(Api.nz(ch.total_reviews)) or 0
     local chap_tag = total > 0 and commentLinkHtml(-1, total, st(-1)) or ""
-    local out = { '<html><head><meta charset="utf-8"><title>', esc(ch.title),
-        '</title>', css, '</head><body><h2>', esc(ch.title), chap_tag, '</h2>' }
+    local out
+    if is_epub then
+        out = {
+            '<?xml version="1.0" encoding="utf-8"?>\n',
+            '<html xmlns="http://www.w3.org/1999/xhtml"><head><meta charset="utf-8"/><title>',
+            esc(ch.title), '</title>', css, '</head><body><h2>', esc(ch.title), chap_tag, '</h2>',
+        }
+    else
+        out = { '<html><head><meta charset="utf-8"><title>', esc(ch.title),
+            '</title>', css, '</head><body><h2>', esc(ch.title), chap_tag, '</h2>' }
+    end
     for _i, p in ipairs(ch.paragraphs or {}) do
         local n = tonumber(Api.nz(p.review_count)) or 0
         local tag = n > 0 and commentLinkHtml(p.index, n, st(p.index)) or ""
-        out[#out + 1] = "<p>" .. esc(p.text) .. tag .. "</p>"
+        local body = (is_epub and type(p.html) == "string" and p.html ~= "") and p.html or esc(p.text)
+        out[#out + 1] = "<p>" .. body .. tag .. "</p>"
     end
     out[#out + 1] = "</body></html>"
     return table.concat(out)
 end
 
--- Update a specific inline tag in the local chapter HTML file ("idle" | "loading" | "cached").
+-- Update a specific inline tag in the local chapter file ("idle" | "loading" | "cached").
 local function updateTagState(book_id, cid, seg, count, state)
-    local hp = Cache.chapterHtmlPath(book_id, cid)
-    local f = io.open(hp, "r")
+    local _p, meta = Cache.getChapter(book_id, cid)
+    local is_epub = meta and meta.is_epub == true
+    local src_path = is_epub and Cache.chapterXhtmlPath(book_id, cid) or Cache.chapterHtmlPath(book_id, cid)
+    local f = io.open(src_path, "r")
     if not f then return false end
     local html = f:read("*a")
     f:close()
@@ -143,14 +178,17 @@ local function updateTagState(book_id, cid, seg, count, state)
     local repl = commentLinkHtml(seg, count, state)
     local updated, n = html:gsub(pat, function() return repl end, 1)
     if n == 0 or updated == html then return false end
-    local wf = io.open(hp, "w")
+    local wf = io.open(src_path, "w")
     if not wf then return false end
     wf:write(updated)
     wf:close()
+    if is_epub then
+        Cache.repackChapterEpub(book_id, cid, updated, meta)
+    end
     return true
 end
 
--- Apply current comment_enabled CSS to all locally cached chapter HTMLs immediately.
+-- Apply current comment_enabled CSS to all locally cached chapter HTML/EPUBs immediately.
 function Reader.syncCommentTagStyle()
     local rule = commentTagCssRule()
     local ch_root = Cache.root() .. "/chapters"
@@ -160,7 +198,8 @@ function Reader.syncCommentTagStyle()
                 local bdir = ch_root .. "/" .. bid
                 if lfs.attributes(bdir, "mode") == "directory" then
                     for fname in lfs.dir(bdir) do
-                        if fname:match("%.html$") then
+                        local cid_x = fname:match("^(.+)%.xhtml$")
+                        if fname:match("%.html$") or cid_x then
                             local p = bdir .. "/" .. fname
                             local f = io.open(p, "r")
                             if f then
@@ -170,6 +209,12 @@ function Reader.syncCommentTagStyle()
                                 if n > 0 and updated ~= html then
                                     local wf = io.open(p, "w")
                                     if wf then wf:write(updated); wf:close() end
+                                    if cid_x then
+                                        local _ep, meta = Cache.getChapter(bid, cid_x)
+                                        if meta and meta.is_epub then
+                                            Cache.repackChapterEpub(bid, cid_x, updated, meta)
+                                        end
+                                    end
                                 end
                             end
                         end
@@ -208,6 +253,8 @@ local function makeMeta(book_id, ch, book_title)
         paragraphs = paras,
         total_reviews = tonumber(Api.nz(ch.total_reviews)) or 0,
         chap_is_hot = ch.chap_is_hot == true,
+        encrypted = ch.encrypted == true,
+        fonts = type(ch.fonts) == "table" and #ch.fonts > 0 and ch.fonts or nil,
     }
 end
 
