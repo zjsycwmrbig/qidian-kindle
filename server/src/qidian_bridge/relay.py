@@ -740,7 +740,7 @@ class Relay:
         if fonts_meta:
             ch_record["encrypted"] = True
             ch_record["fonts"] = fonts_meta
-            ch_record["font_mode"] = "composite-v2" if used_composite_font else "legacy-range"
+            ch_record["font_mode"] = "composite-v3" if used_composite_font else "legacy-range"
             if used_composite_font and font_sources_meta:
                 ch_record["font_sources"] = font_sources_meta
         ch_obj = self._store(("ch", book_id, chapter_id), ch_record)

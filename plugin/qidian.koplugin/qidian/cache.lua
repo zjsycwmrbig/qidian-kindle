@@ -102,7 +102,7 @@ end
 
 local function chapterMetaCompatible(meta)
     if not meta then return false end
-    if meta.encrypted and meta.font_mode ~= "composite-v2" and meta.font_mode ~= "legacy-range" then
+    if meta.encrypted and meta.font_mode ~= "composite-v3" and meta.font_mode ~= "legacy-range" then
         return false
     end
     return true
