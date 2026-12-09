@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from . import fonts as font_compositor
 from . import parsers
 from .config import Settings
 from .errors import AgentOffline, BadRequest, Locked, NotFound, Upstream
@@ -118,6 +119,17 @@ class Relay:
             except Exception:  # noqa: BLE001
                 pass
         return None
+
+    @staticmethod
+    def _chapter_cache_valid(chapter: dict[str, Any]) -> bool:
+        if not chapter.get("encrypted"):
+            return True
+        if chapter.get("font_mode") == "legacy-range":
+            return True
+        return any(
+            isinstance(font, dict) and font.get("composite") is True
+            for font in chapter.get("fonts") or []
+        )
 
     def _store(self, key: tuple, value: Any):
         ts = time.time()
@@ -588,7 +600,12 @@ class Relay:
         ch = parsers.parse_chapter(p["html"])
         fa = p.get("font_assets")
         fonts_meta: list[dict[str, Any]] = []
+        font_sources_meta: list[dict[str, Any]] = []
+        font_inputs: list[dict[str, Any]] = []
+        font_page_families: list[str] = []
+        used_composite_font = False
         if isinstance(fa, dict) and fa.get("fonts"):
+            font_page_families = [str(x) for x in (fa.get("families") or []) if str(x)]
             for f in fa.get("fonts") or []:
                 b64 = f.get("b64") or ""
                 fam = str(f.get("family") or "").strip()
@@ -602,11 +619,19 @@ class Relay:
                 if len(raw) < 256:
                     continue
                 fname = self._save_font_bytes(raw, fmt)
-                fonts_meta.append({
+                source_meta = {
                     "family": fam,
                     "file": fname,
                     "format": fmt,
                     "unicode_range": str(f.get("unicode_range") or ""),
+                }
+                font_sources_meta.append(source_meta)
+                fonts_meta.append(source_meta)
+                font_inputs.append({
+                    "family": fam,
+                    "raw": raw,
+                    "format": fmt,
+                    "unicode_range": source_meta["unicode_range"],
                 })
             # Prefer browser-laid-out visible/ordered paragraphs (resolves CSS flex order, ::before/::after, font-size:0)
             fa_paras = fa.get("paragraphs")
@@ -626,11 +651,30 @@ class Relay:
                         p_cnt = int(fp.get("review_count") or 0)
                     except (TypeError, ValueError):
                         p_cnt = 0
-                    cleaned_paras.append({"index": p_idx, "text": txt, "review_count": p_cnt})
+                    clean_runs: list[dict[str, Any]] = []
+                    for run in fp.get("runs") or []:
+                        if not isinstance(run, dict):
+                            continue
+                        run_text = str(run.get("text") or "")
+                        if not run_text:
+                            continue
+                        clean_runs.append({
+                            "text": run_text,
+                            "families": [
+                                str(x) for x in (run.get("families") or [])
+                                if str(x)
+                            ],
+                        })
+                    cleaned_paras.append({
+                        "index": p_idx,
+                        "text": txt,
+                        "review_count": p_cnt,
+                        "runs": clean_runs,
+                    })
                 if cleaned_paras:
                     ch["paragraphs"] = cleaned_paras
             if fonts_meta:
-                log.info("chapter_fonts ch=%s/%s fonts=%s paras=%d",
+                log.info("chapter_font_sources ch=%s/%s fonts=%s paras=%d",
                          book_id, chapter_id,
                          [(x["family"], x["file"], x["unicode_range"]) for x in fonts_meta],
                          len(ch["paragraphs"]))
@@ -638,6 +682,39 @@ class Relay:
             raise Locked("该章节未订阅")
         if not ch["paragraphs"]:
             raise Upstream("未解析到正文")
+        if font_inputs:
+            try:
+                composite = font_compositor.compose_chapter_font(
+                    font_inputs,
+                    ch["paragraphs"],
+                    page_families=font_page_families,
+                )
+                composite_file = self._save_font_bytes(composite.data, "ttf")
+                fonts_meta = [{
+                    "family": composite.family,
+                    "file": composite_file,
+                    "format": "ttf",
+                    "composite": True,
+                }]
+                ch["paragraphs"] = composite.paragraphs
+                used_composite_font = True
+                log.info(
+                    "chapter_font_composite ch=%s/%s family=%s file=%s stats=%s",
+                    book_id,
+                    chapter_id,
+                    composite.family,
+                    composite_file,
+                    composite.stats,
+                )
+            except Exception as e:  # noqa: BLE001
+                log.warning(
+                    "chapter_font_composite_failed ch=%s/%s err=%s",
+                    book_id,
+                    chapter_id,
+                    e,
+                )
+        for para in ch["paragraphs"]:
+            para.pop("runs", None)
         summary = p.get("reviewsummary")
         smap = parsers.parse_review_summary(summary) if summary else {}
         for para in ch["paragraphs"]:
@@ -647,7 +724,7 @@ class Relay:
                 para["is_hot"] = info["is_hot"]
             else:
                 para["is_hot"] = False
-            if fonts_meta:
+            if fonts_meta and not used_composite_font:
                 para["html"] = parsers.wrap_paragraph_with_font_spans(para["text"], fonts_meta)
         chap_info = smap.get(-1, {})
         total = ((summary or {}).get("data") or {}).get("total") or sum(v["count"] for v in smap.values())
@@ -660,6 +737,9 @@ class Relay:
         if fonts_meta:
             ch_record["encrypted"] = True
             ch_record["fonts"] = fonts_meta
+            ch_record["font_mode"] = "composite-v1" if used_composite_font else "legacy-range"
+            if used_composite_font and font_sources_meta:
+                ch_record["font_sources"] = font_sources_meta
         ch_obj = self._store(("ch", book_id, chapter_id), ch_record)
         # Also store any bundled comments returned by the tab!
         raw_cmts = p.get("comments") or {}
@@ -892,7 +972,7 @@ class Relay:
             if not re.fullmatch(r"\d{1,20}", cid):
                 continue
             ch = self._cached(("ch", book_id, cid), 86400 * 30)
-            if not ch:
+            if not ch or not self._chapter_cache_valid(ch):
                 continue
             chapters.append(ch)
             # Collect all cached comments for this chapter from disk/mem
@@ -964,8 +1044,11 @@ class Relay:
 
     async def chapter(self, book_id: str, chapter_id: str, refresh: bool = False) -> dict[str, Any]:
         self._check_id(book_id, chapter_id)
-        if (hit := self._cached(("ch", book_id, chapter_id), 86400 * 7, refresh)) is not None:
+        hit = self._cached(("ch", book_id, chapter_id), 86400 * 7, refresh)
+        if hit is not None and self._chapter_cache_valid(hit):
             return hit
+        if hit is not None:
+            log.info("chapter_font_cache_stale book=%s chapter=%s", book_id, chapter_id)
         step = {"kind": "chapter", "url": f"https://www.qidian.com/chapter/{book_id}/{chapter_id}/"}
         res = await self.run("chapter", step, lambda r: None)
         ch_obj, _, _ = self._process_chapter_payload(book_id, chapter_id, res[0])

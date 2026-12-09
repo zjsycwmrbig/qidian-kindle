@@ -100,20 +100,31 @@ local function chapterMetaPath(book_id, cid)
     return bookChapterDir(book_id) .. "/" .. tostring(cid) .. ".meta.lua"
 end
 
+local function chapterMetaCompatible(meta)
+    if not meta then return false end
+    if meta.encrypted and meta.font_mode ~= "composite-v1" and meta.font_mode ~= "legacy-range" then
+        return false
+    end
+    return true
+end
+
 function Cache.chapterSet(book_id)
     local set = {}
     local dir = Cache.root() .. "/chapters/" .. tostring(book_id)
     if lfs.attributes(dir, "mode") ~= "directory" then return set end
     for fname in lfs.dir(dir) do
         local cid = fname:match("^(.+)%.html$") or fname:match("^(.+)%.epub$")
-        if cid then set[cid] = true end
+        if cid and not set[cid] then
+            local meta = readLua(chapterMetaPath(book_id, cid))
+            if chapterMetaCompatible(meta) then set[cid] = true end
+        end
     end
     return set
 end
 
 function Cache.getChapter(book_id, cid)
     local meta = readLua(chapterMetaPath(book_id, cid))
-    if not meta then return nil end
+    if not chapterMetaCompatible(meta) then return nil end
     if meta.is_epub then
         local ep = Cache.chapterEpubPath(book_id, cid)
         if lfs.attributes(ep, "mode") == "file" then return ep, meta end
@@ -492,12 +503,14 @@ function Cache.bookChapters(book_id)
             if cid then
                 local a = lfs.attributes(bdir .. "/" .. fname)
                 local meta = readLua(bdir .. "/" .. cid .. ".meta.lua")
-                by_id[cid] = {
-                    chapter_id = cid,
-                    title = (meta and meta.title) or ("章节 " .. cid),
-                    bytes = (a and a.size or 0) + (cm_bytes[cid] or 0),
-                    comments = cm_counts[cid] or 0,
-                }
+                if chapterMetaCompatible(meta) then
+                    by_id[cid] = {
+                        chapter_id = cid,
+                        title = (meta and meta.title) or ("章节 " .. cid),
+                        bytes = (a and a.size or 0) + (cm_bytes[cid] or 0),
+                        comments = cm_counts[cid] or 0,
+                    }
+                end
             end
         end
     end

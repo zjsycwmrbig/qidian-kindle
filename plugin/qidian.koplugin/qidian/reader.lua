@@ -255,6 +255,7 @@ local function makeMeta(book_id, ch, book_title)
         chap_is_hot = ch.chap_is_hot == true,
         encrypted = ch.encrypted == true,
         fonts = type(ch.fonts) == "table" and #ch.fonts > 0 and ch.fonts or nil,
+        font_mode = ch.font_mode,
     }
 end
 

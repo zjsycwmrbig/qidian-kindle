@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.7.2
-// @description  单页请求复用极速评论引擎 + 章节动态加密字体透传：捕获 FontFace/CSSOM 字体与 unicode-range、浏览器布局展平、Web Worker 定时器、两阶段预抓、非阻塞批量入库、右下角实时进度条。
+// @version      0.7.3
+// @description  单页请求复用极速评论引擎 + 单章复合字体：保留浏览器文本 run 与真实字体 cmap，由桥接服务合并为单一 TTF，避开 CREngine 缺字回退错位；Web Worker、两阶段预抓与实时进度条。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
 // @supportURL   https://github.com/zjsycwmrbig/qidian-kindle/issues
@@ -2288,24 +2288,50 @@
     }
   }
 
-  function extractVisibleOrderedText(node) {
-    if (!node) return '';
-    if (node.nodeType === 3) return node.nodeValue || '';
-    if (node.nodeType !== 1) return '';
+  function cssFamilies(el) {
+    try {
+      return String(W.getComputedStyle(el).fontFamily || '')
+        .split(',')
+        .map(cleanFontFamily)
+        .filter(Boolean);
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function appendTextRun(out, text, families) {
+    if (!text) return;
+    const famKey = families.join('\n');
+    const prev = out.length > 0 ? out[out.length - 1] : null;
+    if (prev && prev._famKey === famKey) {
+      prev.text += text;
+      return;
+    }
+    out.push({ text, families: families.slice(), _famKey: famKey });
+  }
+
+  function extractVisibleOrderedRuns(node, parentEl) {
+    if (!node) return [];
+    if (node.nodeType === 3) {
+      const fams = parentEl ? cssFamilies(parentEl) : [];
+      return node.nodeValue ? [{ text: node.nodeValue, families: fams }] : [];
+    }
+    if (node.nodeType !== 1) return [];
     if (node.classList && (
       node.classList.contains('review')
       || node.classList.contains('review-icon')
       || node.classList.contains('review-count')
-    )) return '';
+    )) return [];
     let cs;
     try { cs = W.getComputedStyle(node); } catch (e) { cs = null; }
     if (cs) {
-      if (cs.display === 'none' || cs.visibility === 'hidden') return '';
-      if (parseFloat(cs.opacity) === 0) return '';
-      if (cs.width === '0px' && cs.overflow === 'hidden') return '';
+      if (cs.display === 'none' || cs.visibility === 'hidden') return [];
+      if (parseFloat(cs.opacity) === 0) return [];
+      if (cs.width === '0px' && cs.overflow === 'hidden') return [];
     }
-    const ownSizeZero = cs ? parseFloat(cs.fontSize) === 0 : false;
-    let out = readPseudoContent(node, '::before');
+    const families = cssFamilies(node);
+    const out = [];
+    appendTextRun(out, readPseudoContent(node, '::before'), families);
     let children = Array.from(node.childNodes || []);
     if (cs && (cs.display === 'flex' || cs.display === 'inline-flex')) {
       const decorated = children.map((ch, idx) => {
@@ -2319,15 +2345,35 @@
       if (cs.flexDirection === 'row-reverse') decorated.reverse();
       children = decorated.map((x) => x.ch);
     }
+    const ownSizeZero = cs ? parseFloat(cs.fontSize) === 0 : false;
     for (const ch of children) {
       if (ch.nodeType === 3) {
-        if (!ownSizeZero) out += (ch.nodeValue || '');
+        if (!ownSizeZero) appendTextRun(out, ch.nodeValue || '', families);
       } else if (ch.nodeType === 1) {
-        out += extractVisibleOrderedText(ch);
+        for (const run of extractVisibleOrderedRuns(ch, node)) appendTextRun(out, run.text, run.families);
       }
     }
-    out += readPseudoContent(node, '::after');
+    appendTextRun(out, readPseudoContent(node, '::after'), families);
     return out;
+  }
+
+  function normalizeParagraphRuns(runs) {
+    const out = [];
+    for (const run of runs || []) {
+      appendTextRun(out, String(run.text || '').replace(/[\r\n\t]+/g, ' '), run.families || []);
+    }
+    let trimmingStart = true;
+    for (const run of out) {
+      if (trimmingStart) run.text = run.text.replace(/^[\s\u3000]+/, '');
+      if (run.text) trimmingStart = false;
+    }
+    let trimmingEnd = true;
+    for (let i = out.length - 1; i >= 0; i--) {
+      if (trimmingEnd) out[i].text = out[i].text.replace(/[\s\u3000]+$/, '');
+      if (out[i].text) trimmingEnd = false;
+    }
+    for (const run of out) delete run._famKey;
+    return out.filter((run) => run.text);
   }
 
   function extractEncryptedParagraphs(mainEl) {
@@ -2343,9 +2389,9 @@
       const index = (idxRaw !== null && idxRaw !== '' && Number.isFinite(Number(idxRaw))) ? Number(idxRaw) : i;
       const reviewCount = (cntRaw !== null && cntRaw !== '' && Number.isFinite(Number(cntRaw))) ? Number(cntRaw) : 0;
       const target = (span && span.tagName !== 'P') ? span : p;
-      const raw = extractVisibleOrderedText(target);
-      const text = raw.replace(/[\r\n\t]+/g, ' ').replace(/^[\s\u3000]+|[\s\u3000]+$/g, '');
-      if (text) out.push({ index, text, review_count: reviewCount });
+      const runs = normalizeParagraphRuns(extractVisibleOrderedRuns(target, p));
+      const text = runs.map((run) => run.text).join('');
+      if (text) out.push({ index, text, review_count: reviewCount, runs });
     }
     return out;
   }
@@ -2374,7 +2420,7 @@
     if (mainEl) {
       try { addFamilyList(W.getComputedStyle(mainEl).fontFamily); } catch (e) { /* noop */ }
       try {
-        for (const p of Array.from(mainEl.querySelectorAll('p')).slice(0, 3)) {
+        for (const p of Array.from(mainEl.querySelectorAll('p'))) {
           addFamilyList(W.getComputedStyle(p).fontFamily);
         }
       } catch (e) { /* noop */ }
@@ -2452,10 +2498,12 @@
     const res = {
       encrypted: fonts.length > 0,
       fonts,
+      families: usedFamilies,
       paragraphs,
       ms: Date.now() - t0,
     };
-    alog('info', 'font_collect', `fonts=${fonts.map((f) => `${f.family}:${f.format}:${f.bytes}B[${f.unicode_range || '*'}]`).join(',')} paras=${paragraphs.length} ms=${res.ms}`, true);
+    const runCount = paragraphs.reduce((n, p) => n + ((p.runs && p.runs.length) || 0), 0);
+    alog('info', 'font_collect', `fonts=${fonts.map((f) => `${f.family}:${f.format}:${f.bytes}B[${f.unicode_range || '*'}]`).join(',')} paras=${paragraphs.length} runs=${runCount} ms=${res.ms}`, true);
     return res;
   }
 
@@ -2704,7 +2752,7 @@
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', `v0.7.2 mode=${cfg.commentMode} simDisabled=${SIMULATE_MODE_DISABLED} timerWorker=${!!timerWorker} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
+  alog('info', 'boot', `v0.7.3 mode=${cfg.commentMode} simDisabled=${SIMULATE_MODE_DISABLED} timerWorker=${!!timerWorker} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }
