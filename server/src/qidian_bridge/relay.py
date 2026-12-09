@@ -668,6 +668,7 @@ class Relay:
                     cleaned_paras.append({
                         "index": p_idx,
                         "text": txt,
+                        "visible_text": str(fp.get("visible_text") or "").strip(),
                         "review_count": p_cnt,
                         "runs": clean_runs,
                     })
@@ -715,6 +716,7 @@ class Relay:
                 )
         for para in ch["paragraphs"]:
             para.pop("runs", None)
+            para.pop("visible_text", None)
         summary = p.get("reviewsummary")
         smap = parsers.parse_review_summary(summary) if summary else {}
         for para in ch["paragraphs"]:
@@ -737,7 +739,7 @@ class Relay:
         if fonts_meta:
             ch_record["encrypted"] = True
             ch_record["fonts"] = fonts_meta
-            ch_record["font_mode"] = "composite-v1" if used_composite_font else "legacy-range"
+            ch_record["font_mode"] = "composite-v2" if used_composite_font else "legacy-range"
             if used_composite_font and font_sources_meta:
                 ch_record["font_sources"] = font_sources_meta
         ch_obj = self._store(("ch", book_id, chapter_id), ch_record)

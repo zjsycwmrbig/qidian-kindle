@@ -136,6 +136,23 @@ def test_composite_font_leaves_chars_missing_from_all_cmaps_unstyled():
     assert result.stats["plain_chars"] == 1
 
 
+def test_visible_text_replaces_hidden_extension_a_placeholders():
+    face = make_font("PlaceholderFace", {0x4E00: 400})
+    result = compose_chapter_font(
+        [{"family": "PlaceholderFace", "raw": face}],
+        [{
+            "index": 1,
+            "text": "㐀㐁一。",
+            "visible_text": "真实文字。",
+            "runs": [{"text": "㐀㐁一。", "families": ["PlaceholderFace"]}],
+        }],
+    )
+
+    assert result.paragraphs[0]["text"] == "真实文字。"
+    assert result.paragraphs[0]["html"] == "真实文字。"
+    assert result.stats["visible_fallback_indices"] == [1]
+
+
 def test_chapter_payload_saves_only_the_composite_font(tmp_path):
     face = make_font("ChapterFace", {0x4E00: 400})
     relay = Relay(Settings(cache_dir=tmp_path, min_nav_interval=0, job_timeout=5))
@@ -170,7 +187,7 @@ def test_chapter_payload_saves_only_the_composite_font(tmp_path):
     assert "runs" not in chapter["paragraphs"][0]
     assert len(chapter["fonts"]) == 1
     assert chapter["fonts"][0]["composite"] is True
-    assert chapter["font_mode"] == "composite-v1"
+    assert chapter["font_mode"] == "composite-v2"
     assert chapter["font_sources"][0]["family"] == "ChapterFace"
     assert (Path(tmp_path) / "fonts" / chapter["fonts"][0]["file"]).is_file()
 
@@ -182,7 +199,7 @@ def test_legacy_encrypted_chapters_are_not_reused():
     })
     assert Relay._chapter_cache_valid({
         "encrypted": True,
-        "font_mode": "composite-v1",
+        "font_mode": "composite-v2",
         "fonts": [{"family": "QidianComposite-x", "file": "new.ttf", "format": "ttf", "composite": True}],
     })
     assert Relay._chapter_cache_valid({

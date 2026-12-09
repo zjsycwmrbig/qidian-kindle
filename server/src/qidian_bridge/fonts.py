@@ -36,7 +36,7 @@ class CompositeFont:
     data: bytes
     family: str
     paragraphs: list[dict[str, Any]]
-    stats: dict[str, int]
+    stats: dict[str, Any]
 
 
 def _clean_family(value: Any) -> str:
@@ -136,6 +136,59 @@ def _source_metrics(face: _Face) -> dict[str, int]:
     }
 
 
+def _should_use_visible_text(
+    paragraph: dict[str, Any],
+    faces: list[_Face],
+    page_families: list[str],
+) -> bool:
+    raw = str(paragraph.get("text") or "")
+    visible = str(paragraph.get("visible_text") or "").strip()
+    if not visible or visible == raw:
+        return False
+    raw_chars = [ch for ch in raw if not ch.isspace()]
+    if not raw_chars:
+        return False
+    unresolved_rare = 0
+    mapped = 0
+    for run in _paragraph_runs(paragraph, page_families):
+        for ch in str(run.get("text") or ""):
+            cp = ord(ch)
+            if ch.isspace():
+                continue
+            face = _select_face(
+                cp,
+                _family_list(run.get("families")),
+                page_families,
+                faces,
+            )
+            if face is not None:
+                mapped += 1
+            elif 0x3400 <= cp <= 0x4DBF:
+                unresolved_rare += 1
+    # Qidian uses hidden Extension-A placeholders for layout substitutions.
+    # Only trust browser innerText when several of those placeholders lack a
+    # dynamic glyph and the raw run also has poor overall font coverage.
+    return unresolved_rare >= 2 and (mapped / len(raw_chars)) < 0.72
+
+
+def _prepare_paragraphs(
+    paragraphs: list[dict[str, Any]],
+    faces: list[_Face],
+    page_families: list[str],
+) -> tuple[list[dict[str, Any]], list[int]]:
+    prepared: list[dict[str, Any]] = []
+    fallback_indices: list[int] = []
+    for paragraph in paragraphs:
+        item = dict(paragraph)
+        if _should_use_visible_text(item, faces, page_families):
+            item["text"] = str(item.get("visible_text") or "").strip()
+            item["runs"] = []
+            item["_plain_visible"] = True
+            fallback_indices.append(int(item.get("index") or 0))
+        prepared.append(item)
+    return prepared, fallback_indices
+
+
 def compose_chapter_font(
     font_inputs: list[dict[str, Any]],
     paragraphs: list[dict[str, Any]],
@@ -156,11 +209,17 @@ def compose_chapter_font(
 
         normalized_page_families = _family_list(page_families)
         owner_cps = {cp for face in faces for cp in face.cmap}
+        paragraphs, visible_fallback_indices = _prepare_paragraphs(
+            paragraphs,
+            faces,
+            normalized_page_families,
+        )
         identity = hashlib.sha256()
         for face in faces:
             identity.update(face.family.encode("utf-8"))
             identity.update(face.raw)
         for paragraph in paragraphs:
+            identity.update(str(paragraph.get("text") or "").encode("utf-8"))
             for run in _paragraph_runs(paragraph, normalized_page_families):
                 identity.update(str(run.get("text") or "").encode("utf-8"))
                 identity.update(("\x1f".join(_family_list(run.get("families"))) + "\x1e").encode("utf-8"))
@@ -171,6 +230,8 @@ def compose_chapter_font(
         missing = 0
         plain = 0
         for paragraph in paragraphs:
+            if paragraph.get("_plain_visible") is True:
+                continue
             for run in _paragraph_runs(paragraph, normalized_page_families):
                 for ch in str(run.get("text") or ""):
                     cp = ord(ch)
@@ -190,7 +251,13 @@ def compose_chapter_font(
                     pair_counts[key] = pair_counts.get(key, 0) + 1
 
         if not pair_counts:
-            raise ValueError("no encrypted glyphs selected")
+            if visible_fallback_indices and faces[0].cmap:
+                # The chapter uses a dynamic font resource but every paragraph
+                # was replaced by visible innerText. Keep a one-glyph font so
+                # the existing EPUB packaging path remains valid.
+                pair_counts[(faces[0].index, min(faces[0].cmap))] = 0
+            else:
+                raise ValueError("no encrypted glyphs selected")
 
         # Preserve the original codepoint whenever possible so CREngine can
         # apply normal CJK line breaking. Conflicting faces get PUA aliases.
@@ -270,6 +337,14 @@ def compose_chapter_font(
 
         rendered_paragraphs: list[dict[str, Any]] = []
         for paragraph in paragraphs:
+            if paragraph.get("_plain_visible") is True:
+                rendered = dict(paragraph)
+                rendered.pop("runs", None)
+                rendered.pop("visible_text", None)
+                rendered.pop("_plain_visible", None)
+                rendered["html"] = _xml_escape(str(rendered.get("text") or ""))
+                rendered_paragraphs.append(rendered)
+                continue
             html_parts: list[str] = []
             span_open = False
             for run in _paragraph_runs(paragraph, normalized_page_families):
@@ -296,6 +371,8 @@ def compose_chapter_font(
                 html_parts.append("</span>")
             rendered = dict(paragraph)
             rendered.pop("runs", None)
+            rendered.pop("visible_text", None)
+            rendered.pop("_plain_visible", None)
             rendered["html"] = "".join(html_parts)
             rendered_paragraphs.append(rendered)
 
@@ -311,6 +388,7 @@ def compose_chapter_font(
                 "pua_aliases": pua_aliases,
                 "plain_chars": plain,
                 "unresolved_chars": missing,
+                "visible_fallback_indices": visible_fallback_indices,
             },
         )
     finally:

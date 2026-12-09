@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.7.3
-// @description  单页请求复用极速评论引擎 + 单章复合字体：保留浏览器文本 run 与真实字体 cmap，由桥接服务合并为单一 TTF，避开 CREngine 缺字回退错位；Web Worker、两阶段预抓与实时进度条。
+// @version      0.7.4
+// @description  单页请求复用极速评论引擎 + 单章复合字体与浏览器可见文本校验：真实 cmap 合并为单一 TTF，并在隐藏占位节点场景自动采用 innerText；Web Worker、两阶段预抓与实时进度条。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
 // @supportURL   https://github.com/zjsycwmrbig/qidian-kindle/issues
@@ -2376,6 +2376,22 @@
     return out.filter((run) => run.text);
   }
 
+  function visibleParagraphText(p) {
+    let text = '';
+    try { text = String(p.innerText || ''); } catch (e) { text = ''; }
+    if (!text) return '';
+    for (const marker of p.querySelectorAll('.review, .review-icon, .review-count')) {
+      let label = '';
+      try { label = String(marker.innerText || marker.textContent || '').trim(); } catch (e) { label = ''; }
+      if (!label) continue;
+      const trimmed = text.replace(/[\s\u3000]+$/, '');
+      if (trimmed.endsWith(label)) {
+        text = trimmed.slice(0, -label.length).replace(/[\s\u3000]+$/, '');
+      }
+    }
+    return text.replace(/[\r\n\t]+/g, ' ').replace(/^[\s\u3000]+|[\s\u3000]+$/g, '');
+  }
+
   function extractEncryptedParagraphs(mainEl) {
     if (!mainEl) return [];
     const out = [];
@@ -2391,7 +2407,14 @@
       const target = (span && span.tagName !== 'P') ? span : p;
       const runs = normalizeParagraphRuns(extractVisibleOrderedRuns(target, p));
       const text = runs.map((run) => run.text).join('');
-      if (text) out.push({ index, text, review_count: reviewCount, runs });
+      const visibleText = visibleParagraphText(p);
+      if (text) out.push({
+        index,
+        text,
+        visible_text: visibleText,
+        review_count: reviewCount,
+        runs,
+      });
     }
     return out;
   }
@@ -2752,7 +2775,7 @@
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', `v0.7.3 mode=${cfg.commentMode} simDisabled=${SIMULATE_MODE_DISABLED} timerWorker=${!!timerWorker} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
+  alog('info', 'boot', `v0.7.4 mode=${cfg.commentMode} simDisabled=${SIMULATE_MODE_DISABLED} timerWorker=${!!timerWorker} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }
