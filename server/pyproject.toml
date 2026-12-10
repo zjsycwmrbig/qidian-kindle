@@ -1,12 +1,14 @@
 [project]
 name = "qidian-bridge"
-version = "0.2.0"
+version = "0.3.0"
 description = "LAN bridge exposing Qidian (web) bookshelf/chapters/comments to a Kindle KOReader plugin, driven by a real browser session."
 requires-python = ">=3.11"
 dependencies = [
   "brotli>=1.1",
   "fastapi>=0.2.0",
   "fonttools>=4.55",
+  "pillow>=10.0",
+  "rapidocr-onnxruntime>=1.4",
   "uvicorn>=0.29",
   "lxml>=5.0",
 ]

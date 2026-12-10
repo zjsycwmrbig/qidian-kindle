@@ -175,7 +175,7 @@ def test_visible_text_replaces_hidden_extension_a_placeholders():
 
 def test_chapter_payload_saves_only_the_composite_font(tmp_path):
     face = make_font("ChapterFace", {0x4E00: 400})
-    relay = Relay(Settings(cache_dir=tmp_path, min_nav_interval=0, job_timeout=5))
+    relay = Relay(Settings(cache_dir=tmp_path, min_nav_interval=0, job_timeout=5, decode_mode="composite"))
     chapter, _comments, _expected = relay._process_chapter_payload(
         "123",
         "456",
@@ -207,7 +207,7 @@ def test_chapter_payload_saves_only_the_composite_font(tmp_path):
     assert "runs" not in chapter["paragraphs"][0]
     assert len(chapter["fonts"]) == 1
     assert chapter["fonts"][0]["composite"] is True
-    assert chapter["font_mode"] == "composite-v3"
+    assert chapter["font_mode"] == "composite-v4"
     assert chapter["font_sources"][0]["family"] == "ChapterFace"
     assert (Path(tmp_path) / "fonts" / chapter["fonts"][0]["file"]).is_file()
 
@@ -219,7 +219,7 @@ def test_legacy_encrypted_chapters_are_not_reused():
     })
     assert Relay._chapter_cache_valid({
         "encrypted": True,
-        "font_mode": "composite-v3",
+        "font_mode": "composite-v4",
         "fonts": [{"family": "QidianComposite-x", "file": "new.ttf", "format": "ttf", "composite": True}],
     })
     assert Relay._chapter_cache_valid({

@@ -23,9 +23,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from . import decoder as glyph_decoder
 from . import fonts as font_compositor
 from . import parsers
-from .config import Settings
+from .config import Settings, VALID_DECODE_MODES, normalize_decode_mode
 from .errors import AgentOffline, BadRequest, Locked, NotFound, Upstream
 
 log = logging.getLogger("qidian.relay")
@@ -73,6 +74,9 @@ class Relay:
         self._cached_rp_keys: set[tuple[str, str, str]] = set()
         self._scanned_rp_chapters: set[tuple[str, str]] = set()
         self._replay_leader: tuple[str, float] | None = None  # (worker_id, expire_ts)
+        self.decode_mode: str = normalize_decode_mode(settings.decode_mode, "auto")
+        self.glyph_store = glyph_decoder.GlyphStore(settings.cache_dir)
+        self._load_runtime_settings()
         self._load_batch_state()
 
     # ------------------------------------------------------------ status
@@ -120,16 +124,81 @@ class Relay:
                 pass
         return None
 
+    def _runtime_settings_file(self) -> Path | None:
+        return (self.s.cache_dir / "runtime_settings.json") if self.s.cache_dir else None
+
+    def _load_runtime_settings(self) -> None:
+        p = self._runtime_settings_file()
+        if not p or not p.is_file():
+            return
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(rec, dict) and rec.get("decode_mode") in VALID_DECODE_MODES:
+                self.decode_mode = str(rec["decode_mode"])
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _save_runtime_settings(self) -> None:
+        p = self._runtime_settings_file()
+        if not p:
+            return
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps({"decode_mode": self.decode_mode}, ensure_ascii=False), encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def get_settings(self) -> dict[str, Any]:
+        backend = glyph_decoder.available_ocr_backend(self.s.ocr_backend)
+        return {
+            "decode_mode": self.decode_mode,
+            "valid_decode_modes": list(VALID_DECODE_MODES),
+            "ocr_available": backend is not None,
+            "ocr_backend": backend,
+            "glyph_cache_size": self.glyph_store.size(),
+            "ocr_min_confidence": self.s.ocr_min_confidence,
+            "ocr_max_low_conf_ratio": self.s.ocr_max_low_conf_ratio,
+        }
+
+    def set_decode_mode(self, mode: str) -> dict[str, Any]:
+        norm = str(mode or "").strip().lower()
+        if norm not in VALID_DECODE_MODES:
+            raise BadRequest(f"decode_mode must be one of: {', '.join(VALID_DECODE_MODES)}")
+        self.decode_mode = norm
+        self._save_runtime_settings()
+        log.info("decode_mode_updated mode=%s", self.decode_mode)
+        return self.get_settings()
+
     @staticmethod
-    def _chapter_cache_valid(chapter: dict[str, Any]) -> bool:
-        if not chapter.get("encrypted"):
+    def _chapter_cache_valid(chapter: dict[str, Any], desired_mode: str | None = None) -> bool:
+        was_encrypted = bool(chapter.get("encrypted")) or bool(chapter.get("decoded_from_encrypted"))
+        if not was_encrypted:
             return True
-        if chapter.get("font_mode") == "legacy-range":
+        fmode = str(chapter.get("font_mode") or "")
+        mode = normalize_decode_mode(desired_mode, "auto") if desired_mode else None
+        if mode == "ocr":
+            return fmode == "ocr-v1"
+        if mode == "composite":
+            if fmode == "legacy-range":
+                return True
+            return fmode == "composite-v4" and any(
+                isinstance(font, dict) and font.get("composite") is True
+                for font in chapter.get("fonts") or []
+            )
+        # Default / auto mode: accept OCR v1, composite-v4, or legacy-range; invalidate older composite-v3/legacy unversioned
+        if fmode in ("ocr-v1", "legacy-range"):
             return True
-        return any(
-            isinstance(font, dict) and font.get("composite") is True
-            for font in chapter.get("fonts") or []
-        )
+        if fmode in ("composite-v4", "composite-v3") and desired_mode is None:
+            return any(
+                isinstance(font, dict) and font.get("composite") is True
+                for font in chapter.get("fonts") or []
+            )
+        if fmode == "composite-v4":
+            return any(
+                isinstance(font, dict) and font.get("composite") is True
+                for font in chapter.get("fonts") or []
+            )
+        return False
 
     def _store(self, key: tuple, value: Any):
         ts = time.time()
@@ -596,7 +665,14 @@ class Relay:
                 fpath.write_bytes(raw)
         return fname
 
-    def _process_chapter_payload(self, book_id: str, chapter_id: str, p: dict[str, Any]) -> tuple[dict[str, Any], int, int]:
+    def _process_chapter_payload(
+        self,
+        book_id: str,
+        chapter_id: str,
+        p: dict[str, Any],
+        decode_mode: str | None = None,
+        ocr_fn: glyph_decoder.OcrCallable | None = None,
+    ) -> tuple[dict[str, Any], int, int]:
         ch = parsers.parse_chapter(p["html"])
         fa = p.get("font_assets")
         fonts_meta: list[dict[str, Any]] = []
@@ -684,7 +760,55 @@ class Relay:
             raise Locked("该章节未订阅")
         if not ch["paragraphs"]:
             raise Upstream("未解析到正文")
-        if font_inputs:
+        effective_mode = normalize_decode_mode(decode_mode or self.decode_mode, "auto")
+        used_ocr_decode = False
+        ocr_stats: dict[str, Any] | None = None
+        if font_inputs and effective_mode in ("auto", "ocr"):
+            try:
+                decoded = glyph_decoder.decode_chapter_ocr(
+                    font_inputs,
+                    ch["paragraphs"],
+                    page_families=font_page_families,
+                    glyph_store=self.glyph_store,
+                    ocr_backend=self.s.ocr_backend,
+                    min_confidence=self.s.ocr_min_confidence,
+                    ocr_fn=ocr_fn,
+                )
+                low_ratio = float(decoded.stats.get("low_conf_ratio", 0.0))
+                failed_cnt = int(decoded.stats.get("failed", 0))
+                accept_ocr = (
+                    effective_mode == "ocr"
+                    or (failed_cnt == 0 and low_ratio <= self.s.ocr_max_low_conf_ratio)
+                )
+                if accept_ocr:
+                    ch["paragraphs"] = decoded.paragraphs
+                    fonts_meta = []
+                    used_ocr_decode = True
+                    ocr_stats = decoded.stats
+                    log.info(
+                        "chapter_ocr_decoded ch=%s/%s mode=%s stats=%s",
+                        book_id,
+                        chapter_id,
+                        effective_mode,
+                        decoded.stats,
+                    )
+                else:
+                    log.warning(
+                        "chapter_ocr_fallback_composite ch=%s/%s low_ratio=%.3f failed=%d",
+                        book_id,
+                        chapter_id,
+                        low_ratio,
+                        failed_cnt,
+                    )
+            except Exception as e:  # noqa: BLE001
+                log.warning(
+                    "chapter_ocr_failed ch=%s/%s mode=%s err=%s",
+                    book_id,
+                    chapter_id,
+                    effective_mode,
+                    e,
+                )
+        if font_inputs and not used_ocr_decode:
             try:
                 composite = font_compositor.compose_chapter_font(
                     font_inputs,
@@ -737,10 +861,18 @@ class Relay:
             "paragraphs": ch["paragraphs"], "total_reviews": int(total or 0),
             "chap_is_hot": bool(chap_info.get("is_hot")),
         }
-        if fonts_meta:
+        if used_ocr_decode:
+            ch_record["encrypted"] = False
+            ch_record["decoded_from_encrypted"] = True
+            ch_record["font_mode"] = "ocr-v1"
+            if ocr_stats:
+                ch_record["decode_stats"] = ocr_stats
+            if font_sources_meta:
+                ch_record["font_sources"] = font_sources_meta
+        elif fonts_meta:
             ch_record["encrypted"] = True
             ch_record["fonts"] = fonts_meta
-            ch_record["font_mode"] = "composite-v3" if used_composite_font else "legacy-range"
+            ch_record["font_mode"] = "composite-v4" if used_composite_font else "legacy-range"
             if used_composite_font and font_sources_meta:
                 ch_record["font_sources"] = font_sources_meta
         ch_obj = self._store(("ch", book_id, chapter_id), ch_record)
@@ -965,9 +1097,10 @@ class Relay:
         self._batch_tasks = [t for t in self._batch_tasks if t["state"] != "done"]
         self._save_batch_state()
 
-    def batch_pull(self, book_id: str, chapter_ids: list[str]) -> dict[str, Any]:
+    def batch_pull(self, book_id: str, chapter_ids: list[str], decode_mode: str | None = None) -> dict[str, Any]:
         """Bulk-return cached chapters and all their cached comments from Mac disk in ONE response."""
         self._check_id(book_id)
+        desired = normalize_decode_mode(decode_mode or self.decode_mode, "auto")
         chapters: list[dict[str, Any]] = []
         comments: dict[str, dict[str, Any]] = {}
         for cid in chapter_ids[:20]:
@@ -975,7 +1108,7 @@ class Relay:
             if not re.fullmatch(r"\d{1,20}", cid):
                 continue
             ch = self._cached(("ch", book_id, cid), 86400 * 30)
-            if not ch or not self._chapter_cache_valid(ch):
+            if not ch or not self._chapter_cache_valid(ch, desired_mode=desired):
                 continue
             chapters.append(ch)
             # Collect all cached comments for this chapter from disk/mem
@@ -1045,16 +1178,24 @@ class Relay:
         toc["book_id"] = book_id
         return self._store(("toc", book_id), toc)
 
-    async def chapter(self, book_id: str, chapter_id: str, refresh: bool = False) -> dict[str, Any]:
+    async def chapter(
+        self,
+        book_id: str,
+        chapter_id: str,
+        refresh: bool = False,
+        decode_mode: str | None = None,
+    ) -> dict[str, Any]:
         self._check_id(book_id, chapter_id)
+        desired = normalize_decode_mode(decode_mode or self.decode_mode, "auto")
         hit = self._cached(("ch", book_id, chapter_id), 86400 * 7, refresh)
-        if hit is not None and self._chapter_cache_valid(hit):
+        if hit is not None and self._chapter_cache_valid(hit, desired_mode=desired):
             return hit
         if hit is not None:
-            log.info("chapter_font_cache_stale book=%s chapter=%s", book_id, chapter_id)
+            log.info("chapter_font_cache_stale book=%s chapter=%s want_mode=%s have=%s",
+                     book_id, chapter_id, desired, hit.get("font_mode"))
         step = {"kind": "chapter", "url": f"https://www.qidian.com/chapter/{book_id}/{chapter_id}/"}
         res = await self.run("chapter", step, lambda r: None)
-        ch_obj, _, _ = self._process_chapter_payload(book_id, chapter_id, res[0])
+        ch_obj, _, _ = self._process_chapter_payload(book_id, chapter_id, res[0], decode_mode=desired)
         return ch_obj
 
     async def comments(self, book_id: str, chapter_id: str, segment: int, page_no: int, refresh: bool = False) -> dict[str, Any]:

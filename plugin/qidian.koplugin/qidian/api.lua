@@ -135,10 +135,20 @@ local function ensureChapterFonts(ch)
 end
 
 function Api.chapter(book_id, cid, refresh)
+    local mode = Config:getDecodeMode()
+    local path = "/books/" .. tostring(book_id) .. "/chapters/" .. tostring(cid)
+        .. "?decode_mode=" .. tostring(mode)
     local data, err, code = doRequest(Config:getServer(), Config:getToken(), "GET",
-        withRefresh("/books/" .. tostring(book_id) .. "/chapters/" .. tostring(cid), refresh))
+        withRefresh(path, refresh))
     if data then ensureChapterFonts(data) end
     return data, err, code
+end
+function Api.getSettings()
+    return doRequest(Config:getServer(), Config:getToken(), "GET", "/settings", nil, 8)
+end
+function Api.setDecodeMode(mode)
+    local body = JSON.encode({ decode_mode = tostring(mode or "auto") })
+    return doRequest(Config:getServer(), Config:getToken(), "POST", "/settings", body, 8)
 end
 function Api.comments(book_id, cid, segment, page, refresh)
     local p = string.format("/books/%s/chapters/%s/comments?segment=%d&page=%d",
@@ -165,7 +175,11 @@ function Api.batchDelete(task_id)
     return doRequest(Config:getServer(), Config:getToken(), "DELETE", "/batch/tasks/" .. tostring(task_id), nil, 10)
 end
 function Api.batchPull(book_id, chapter_ids)
-    local body = JSON.encode({ book_id = tostring(book_id), chapter_ids = chapter_ids })
+    local body = JSON.encode({
+        book_id = tostring(book_id),
+        chapter_ids = chapter_ids,
+        decode_mode = Config:getDecodeMode(),
+    })
     local data, err, code = doRequest(Config:getServer(), Config:getToken(), "POST", "/batch/pull", body, 30)
     if data and type(data.chapters) == "table" then
         for _i, ch in ipairs(data.chapters) do ensureChapterFonts(ch) end

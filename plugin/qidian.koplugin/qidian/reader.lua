@@ -254,6 +254,7 @@ local function makeMeta(book_id, ch, book_title)
         total_reviews = tonumber(Api.nz(ch.total_reviews)) or 0,
         chap_is_hot = ch.chap_is_hot == true,
         encrypted = ch.encrypted == true,
+        decoded_from_encrypted = ch.decoded_from_encrypted == true,
         fonts = type(ch.fonts) == "table" and #ch.fonts > 0 and ch.fonts or nil,
         font_mode = ch.font_mode,
     }

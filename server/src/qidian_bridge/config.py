@@ -5,6 +5,19 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+VALID_DECODE_MODES = ("auto", "ocr", "composite")
+VALID_OCR_BACKENDS = ("auto", "rapidocr", "vision", "none")
+
+
+def normalize_decode_mode(value: str | None, default: str = "auto") -> str:
+    mode = str(value or "").strip().lower()
+    return mode if mode in VALID_DECODE_MODES else default
+
+
+def normalize_ocr_backend(value: str | None, default: str = "auto") -> str:
+    backend = str(value or "").strip().lower()
+    return backend if backend in VALID_OCR_BACKENDS else default
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -21,6 +34,10 @@ class Settings:
     log_file: Path | None = Path("logs/bridge.log")
     log_max_bytes: int = 512 * 1024        # 512 KB x 2 files (active + 1 backup) <= 1 MB total
     log_backups: int = 1                   # keep bridge.log + bridge.log.1 (QD_LOG_BACKUPS)
+    decode_mode: str = "auto"              # auto | ocr | composite
+    ocr_backend: str = "auto"              # auto | rapidocr | vision | none
+    ocr_min_confidence: float = 0.80       # minimum per-glyph OCR confidence
+    ocr_max_low_conf_ratio: float = 0.05   # auto-mode fallback threshold to composite font
 
     @staticmethod
     def from_env() -> "Settings":
@@ -39,4 +56,8 @@ class Settings:
             log_file=Path(lfile).resolve() if lfile else None,
             log_max_bytes=int(os.getenv("QD_LOG_MAX_BYTES", str(512 * 1024))),
             log_backups=int(os.getenv("QD_LOG_BACKUPS", "1")),
+            decode_mode=normalize_decode_mode(os.getenv("QD_DECODE_MODE", "auto")),
+            ocr_backend=normalize_ocr_backend(os.getenv("QD_OCR_BACKEND", "auto")),
+            ocr_min_confidence=float(os.getenv("QD_OCR_MIN_CONFIDENCE", "0.80")),
+            ocr_max_low_conf_ratio=float(os.getenv("QD_OCR_MAX_LOW_CONF_RATIO", "0.05")),
         )

@@ -102,10 +102,18 @@ end
 
 local function chapterMetaCompatible(meta)
     if not meta then return false end
-    if meta.encrypted and meta.font_mode ~= "composite-v3" and meta.font_mode ~= "legacy-range" then
-        return false
+    local was_encrypted = (meta.encrypted == true) or (meta.decoded_from_encrypted == true)
+    if not was_encrypted then return true end
+    local Config = require("qidian.config")
+    local want = Config:getDecodeMode()
+    local fm = meta.font_mode
+    if want == "ocr" then
+        return fm == "ocr-v1"
+    elseif want == "composite" then
+        return fm == "composite-v4" or fm == "legacy-range"
     end
-    return true
+    -- auto mode: accept OCR v1, composite-v4, or legacy-range
+    return fm == "ocr-v1" or fm == "composite-v4" or fm == "legacy-range"
 end
 
 function Cache.chapterSet(book_id)

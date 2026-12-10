@@ -162,6 +162,18 @@ function Config:setCommentFontSize(v)
     s():flush()
 end
 
+-- Encrypted chapter decode mode on bridge: "auto" (default, OCR + composite fallback) | "ocr" | "composite"
+function Config:getDecodeMode()
+    local v = s():readSetting("decode_mode")
+    if v == "auto" or v == "ocr" or v == "composite" then return v end
+    return "auto"
+end
+function Config:setDecodeMode(v)
+    if v ~= "auto" and v ~= "ocr" and v ~= "composite" then v = "auto" end
+    s():saveSetting("decode_mode", v)
+    s():flush()
+end
+
 -- TOC order: false = ascending (default), true = descending
 function Config:getTocDesc() return s():readSetting("toc_desc") == true end
 function Config:setTocDesc(v) s():saveSetting("toc_desc", v and true or false); s():flush() end

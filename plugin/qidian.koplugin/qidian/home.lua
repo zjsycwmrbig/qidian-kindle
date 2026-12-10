@@ -840,7 +840,10 @@ function Home:buildSettings(sw, bh)
                 or c_mode == "all" and "全部评论"
                 or c_mode == "count" and ("≥" .. Config:getCommentMinCount() .. "评")
                 or ("热评或≥" .. Config:getCommentMinCount() .. "评"))
-        local pf_val = (Config:getPrefetch()
+        local d_mode = Config:getDecodeMode()
+        local decode_txt = d_mode == "ocr" and "纯OCR"
+            or (d_mode == "composite" and "合成字体" or "智能OCR")
+        local pf_val = decode_txt .. " · " .. (Config:getPrefetch()
             and string.format("预加载 %d 章 · ", Config:getPrefetchCount())
             or "预加载关 · ") .. cmt_cache_txt
         local entries = {
@@ -953,6 +956,28 @@ function Home:buildSettings(sw, bh)
         }, Config:getCommentFontSize(), function(v) Config:setCommentFontSize(v) end)
 
     elseif self.settings_route == "reading" then
+        col[#col + 1] = optionRow(self, w, "加密章节解码方式（中转端）", {
+            { "auto", "智能 OCR" }, { "ocr", "纯 OCR 明文" }, { "composite", "兼容合成字体" },
+        }, Config:getDecodeMode(), function(v)
+            Config:setDecodeMode(v)
+            Async.run(function() return Api.setDecodeMode(v) end, function(res, err)
+                local label = v == "ocr" and "纯 OCR 明文"
+                    or (v == "composite" and "兼容合成字体" or "智能 OCR（失败回退合成）")
+                if res then
+                    local extra = (v ~= "composite" and res.ocr_available == false)
+                        and "（中转端未装 OCR 引擎，将自动回退）" or ""
+                    UIManager:show(InfoMessage:new{
+                        text = "已切换为：" .. label .. extra .. "\n重开或刷新加密章节生效",
+                        timeout = 2.5,
+                    })
+                else
+                    UIManager:show(InfoMessage:new{
+                        text = "本地已保存：" .. label .. "\n（同步中转失败：" .. tostring(err or "未连接") .. "）",
+                        timeout = 2.5,
+                    })
+                end
+            end)
+        end)
         col[#col + 1] = optionRow(self, w, "缓存包含评论（默认开启）", {
             { true, "包含评论" }, { false, "仅正文" },
         }, Config:getCacheIncludeComments(), function(v) Config:setCacheIncludeComments(v) end)

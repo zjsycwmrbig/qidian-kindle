@@ -64,6 +64,11 @@ class BatchCreateReq(BaseModel):
 class BatchPullReq(BaseModel):
     book_id: str
     chapter_ids: list[str]
+    decode_mode: str | None = None
+
+
+class SettingsUpdateReq(BaseModel):
+    decode_mode: str
 
 
 class ReadingSyncReq(BaseModel):
@@ -142,8 +147,18 @@ def create_app(settings: Settings | None = None, relay: Relay | None = None) -> 
             "last_seen_ago": ago,
             "busy": bool(j) or bool(rl._leases),
             "job_state": (j.state if j else ("captcha" if rl._batch_captcha else ("batch" if rl._leases else None))),
+            "decode_mode": rl.decode_mode,
+            "ocr_available": rl.get_settings()["ocr_available"],
             "version": __version__,
         }
+
+    @app.get("/settings")
+    async def get_settings():
+        return rl.get_settings()
+
+    @app.post("/settings")
+    async def update_settings(r: SettingsUpdateReq):
+        return rl.set_decode_mode(r.decode_mode)
 
     @app.get("/shelf")
     async def shelf(refresh: bool = False):
@@ -154,8 +169,8 @@ def create_app(settings: Settings | None = None, relay: Relay | None = None) -> 
         return await rl.toc(book_id, refresh=refresh)
 
     @app.get("/books/{book_id}/chapters/{chapter_id}")
-    async def chapter(book_id: str, chapter_id: str, refresh: bool = False):
-        return await rl.chapter(book_id, chapter_id, refresh=refresh)
+    async def chapter(book_id: str, chapter_id: str, refresh: bool = False, decode_mode: str | None = None):
+        return await rl.chapter(book_id, chapter_id, refresh=refresh, decode_mode=decode_mode)
 
     @app.get("/books/{book_id}/chapters/{chapter_id}/comments")
     async def comments(book_id: str, chapter_id: str, segment: int = -1, page: int = 1, refresh: bool = False):
@@ -255,7 +270,7 @@ def create_app(settings: Settings | None = None, relay: Relay | None = None) -> 
 
     @app.post("/batch/pull")
     async def batch_pull(r: BatchPullReq):
-        return rl.batch_pull(r.book_id, r.chapter_ids)
+        return rl.batch_pull(r.book_id, r.chapter_ids, decode_mode=r.decode_mode)
 
     @app.post("/reading/sync")
     async def reading_sync(r: ReadingSyncReq):
