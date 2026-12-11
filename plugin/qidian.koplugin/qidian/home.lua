@@ -754,34 +754,6 @@ function Home:buildShelf(sw, bh)
     }
 end
 
-function Home:onChapterUnlocked(book, ch)
-    if ch then ch.subscribed = true end
-    if book and self.toc_book and tostring(self.toc_book.book_id) == tostring(book.book_id) then
-        local fresh = Cache.getToc(book.book_id)
-        if fresh and type(fresh.volumes) == "table" then
-            local cur_vname = self.toc_vol and self.toc_vol.name
-            self.toc_data = fresh
-            if cur_vname then
-                for _i, v in ipairs(fresh.volumes) do
-                    if v.name == cur_vname then self.toc_vol = v; break end
-                end
-            end
-        end
-        self:refresh()
-    end
-    local ConfirmBox = require("ui/widget/confirmbox")
-    UIManager:show(ConfirmBox:new{
-        text = "章节已订阅解锁，是否立即打开阅读？",
-        ok_text = "立即阅读",
-        cancel_text = "留在目录",
-        ok_callback = function()
-            local book_id, cid, btitle = book.book_id, ch.chapter_id, book.title
-            self:closeSelf()
-            require("qidian.reader"):open(book_id, cid, btitle, true)
-        end,
-    })
-end
-
 function Home:buildToc(sw, bh)
     local s = UIKit.scale
     local row_h = s(50)
@@ -813,14 +785,7 @@ function Home:buildToc(sw, bh)
                 } or nil,
                 callback = function()
                     if locked then
-                        local book_ref = self.toc_book
-                        require("qidian.subscribe").start({
-                            book_id = book_ref.book_id,
-                            chapter_id = ch.chapter_id,
-                            book_title = book_ref.title,
-                            chapter_title = ch.title,
-                            on_unlocked = function() self:onChapterUnlocked(book_ref, ch) end,
-                        })
+                        UIManager:show(InfoMessage:new{ text = "该章节需在起点订阅后阅读" })
                         return
                     end
                     local book_id, cid, btitle = self.toc_book.book_id, ch.chapter_id, self.toc_book.title
@@ -828,38 +793,11 @@ function Home:buildToc(sw, bh)
                     require("qidian.reader"):open(book_id, cid, btitle, false)
                 end,
                 hold_callback = function()
-                    local ButtonDialog = require("ui/widget/buttondialog")
-                    local book_ref = self.toc_book
-                    local dlg
                     if locked then
-                        dlg = ButtonDialog:new{
-                            title = ch.title or "",
-                            buttons = {
-                                {{ text = "获取订阅报价并解锁…", callback = function()
-                                    UIManager:close(dlg)
-                                    require("qidian.subscribe").start({
-                                        book_id = book_ref.book_id,
-                                        chapter_id = ch.chapter_id,
-                                        book_title = book_ref.title,
-                                        chapter_title = ch.title,
-                                        on_unlocked = function() self:onChapterUnlocked(book_ref, ch) end,
-                                    })
-                                end }},
-                                {{ text = "核对本章订阅状态", callback = function()
-                                    UIManager:close(dlg)
-                                    require("qidian.subscribe").reconcile({
-                                        book_id = book_ref.book_id,
-                                        chapter_id = ch.chapter_id,
-                                        book_title = book_ref.title,
-                                        chapter_title = ch.title,
-                                        on_unlocked = function() self:onChapterUnlocked(book_ref, ch) end,
-                                    })
-                                end }},
-                            },
-                        }
-                        UIManager:show(dlg)
+                        UIManager:show(InfoMessage:new{ text = "该章节需在起点订阅后操作" })
                         return
                     end
+                    local ButtonDialog = require("ui/widget/buttondialog")
                     local inc_cmt = Config:getCacheIncludeComments()
                     local mode = inc_cmt and Config:getCommentCacheMode() or "none"
                     local cmt_desc = not inc_cmt and "仅正文"
@@ -867,47 +805,25 @@ function Home:buildToc(sw, bh)
                             or mode == "all" and "全部段评"
                             or mode == "count" and ("≥" .. Config:getCommentMinCount() .. "评")
                             or ("热评或≥" .. Config:getCommentMinCount() .. "评"))
-                    local btns = {
-                        {{ text = "缓存本章（" .. cmt_desc .. "）", callback = function()
-                            UIManager:close(dlg)
-                            CachePanel.cacheSingleChapter(self, self.toc_book, ch)
-                        end }},
-                        {{ text = "从此章开始批量缓存…", callback = function()
-                            UIManager:close(dlg)
-                            CachePanel.openBatchDialog(self, self.toc_book, self.toc_data, self.toc_vol, ch.chapter_id)
-                        end }},
-                        {{ text = "强制刷新并阅读本章", callback = function()
-                            UIManager:close(dlg)
-                            local book_id, cid, btitle = self.toc_book.book_id, ch.chapter_id, self.toc_book.title
-                            self:closeSelf()
-                            require("qidian.reader"):open(book_id, cid, btitle, true)
-                        end }},
-                    }
-                    if ch.is_vip then
-                        btns[#btns + 1] = {{ text = "查询报价 / 订阅本章…", callback = function()
-                            UIManager:close(dlg)
-                            require("qidian.subscribe").start({
-                                book_id = book_ref.book_id,
-                                chapter_id = ch.chapter_id,
-                                book_title = book_ref.title,
-                                chapter_title = ch.title,
-                                on_unlocked = function() self:onChapterUnlocked(book_ref, ch) end,
-                            })
-                        end }}
-                        btns[#btns + 1] = {{ text = "核对本章订阅状态", callback = function()
-                            UIManager:close(dlg)
-                            require("qidian.subscribe").reconcile({
-                                book_id = book_ref.book_id,
-                                chapter_id = ch.chapter_id,
-                                book_title = book_ref.title,
-                                chapter_title = ch.title,
-                                on_unlocked = function() self:onChapterUnlocked(book_ref, ch) end,
-                            })
-                        end }}
-                    end
+                    local dlg
                     dlg = ButtonDialog:new{
                         title = ch.title or "",
-                        buttons = btns,
+                        buttons = {
+                            {{ text = "缓存本章（" .. cmt_desc .. "）", callback = function()
+                                UIManager:close(dlg)
+                                CachePanel.cacheSingleChapter(self, self.toc_book, ch)
+                            end }},
+                            {{ text = "从此章开始批量缓存…", callback = function()
+                                UIManager:close(dlg)
+                                CachePanel.openBatchDialog(self, self.toc_book, self.toc_data, self.toc_vol, ch.chapter_id)
+                            end }},
+                            {{ text = "强制刷新并阅读本章", callback = function()
+                                UIManager:close(dlg)
+                                local book_id, cid, btitle = self.toc_book.book_id, ch.chapter_id, self.toc_book.title
+                                self:closeSelf()
+                                require("qidian.reader"):open(book_id, cid, btitle, true)
+                            end }},
+                        },
                     }
                     UIManager:show(dlg)
                 end,
@@ -1151,14 +1067,6 @@ function Home:buildSettings(sw, bh)
         col[#col + 1] = optionRow(self, w, "预加载章节数（开启后生效）", {
             { 1, "1 章" }, { 2, "2 章" }, { 3, "3 章" }, { 5, "5 章" },
         }, Config:getPrefetchCount(), function(v) Config:setPrefetchCount(v) end)
-        col[#col + 1] = VerticalSpan:new{ width = s(8) }
-        col[#col + 1] = UIKit.hairline(w, Blitbuffer.COLOR_LIGHT_GRAY)
-        col[#col + 1] = UIKit.SettingRow:new{
-            width = w, inset = 4, label = "VIP 单章订阅状态（中转端）", value = "查看 ›",
-            callback = function()
-                require("qidian.subscribe").showStatus()
-            end,
-        }
     end
 
     return FrameContainer:new{

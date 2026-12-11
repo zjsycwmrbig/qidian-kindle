@@ -5,7 +5,6 @@ local Async = require("qidian.async")
 local Epub = require("qidian.epub")
 
 local Cache = {}
-local removeDir
 
 local function ensureDir(path)
     if lfs.attributes(path, "mode") == "directory" then return path end
@@ -379,7 +378,7 @@ function Cache.formatBytes(n)
 end
 
 -- ---- stats & cleanup
-removeDir = function(dir)
+local function removeDir(dir)
     if lfs.attributes(dir, "mode") ~= "directory" then return end
     for name in lfs.dir(dir) do
         if name ~= "." and name ~= ".." then
@@ -597,27 +596,6 @@ function Cache.clearChapter(book_id, cid)
     os.remove(Cache.root() .. "/chapters/" .. bid .. "/" .. c .. ".xhtml")
     os.remove(Cache.root() .. "/chapters/" .. bid .. "/" .. c .. ".meta.lua")
     os.remove(Cache.root() .. "/comments/" .. bid .. "/" .. c .. ".lua")
-end
-
-function Cache.markChapterSubscribed(book_id, cid)
-    local bid, c = tostring(book_id), tostring(cid)
-    local toc = Cache.getToc(bid)
-    if toc and type(toc.volumes) == "table" then
-        local changed = false
-        for _i, v in ipairs(toc.volumes) do
-            for _j, ch in ipairs(v.chapters or {}) do
-                if tostring(ch.chapter_id) == c and not ch.subscribed then
-                    ch.subscribed = true
-                    changed = true
-                end
-            end
-        end
-        if changed then Cache.saveToc(bid, toc) end
-    end
-    os.remove(Cache.root() .. "/chapters/" .. bid .. "/" .. c .. ".html")
-    os.remove(Cache.root() .. "/chapters/" .. bid .. "/" .. c .. ".epub")
-    os.remove(Cache.root() .. "/chapters/" .. bid .. "/" .. c .. ".xhtml")
-    os.remove(Cache.root() .. "/chapters/" .. bid .. "/" .. c .. ".meta.lua")
 end
 
 function Cache.clearComments()

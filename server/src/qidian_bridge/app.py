@@ -112,15 +112,6 @@ class ReleaseLeaderReq(BaseModel):
     worker_id: str | None = None
 
 
-class SubscribeConfirmReq(BaseModel):
-    quote_token: str
-    idempotency_key: str
-
-
-class SubscribeReconcileReq(BaseModel):
-    tx_id: str | None = None
-
-
 def create_app(settings: Settings | None = None, relay: Relay | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     rl = relay or Relay(settings)
@@ -140,11 +131,7 @@ def create_app(settings: Settings | None = None, relay: Relay | None = None) -> 
     @app.exception_handler(BridgeError)
     async def bridge_error(request: Request, exc: BridgeError):
         log.warning("bridge error %s [%s]: %s", request.url.path, exc.code, exc.message)
-        body = {"error": exc.code, "message": exc.message}
-        if exc.details:
-            for k, v in exc.details.items():
-                body.setdefault(k, v)
-        return JSONResponse(body, status_code=exc.status)
+        return JSONResponse({"error": exc.code, "message": exc.message}, status_code=exc.status)
 
     # ---- Kindle-facing
     @app.get("/health")
@@ -162,8 +149,6 @@ def create_app(settings: Settings | None = None, relay: Relay | None = None) -> 
             "job_state": (j.state if j else ("captcha" if rl._batch_captcha else ("batch" if rl._leases else None))),
             "decode_mode": rl.decode_mode,
             "ocr_available": rl.get_settings()["ocr_available"],
-            "subscribe_enabled": bool(settings.enable_subscribe),
-            "subscribe_ready": bool(settings.enable_subscribe and settings.token),
             "version": __version__,
         }
 
@@ -202,22 +187,6 @@ def create_app(settings: Settings | None = None, relay: Relay | None = None) -> 
     @app.get("/books/{book_id}/chapters/{chapter_id}")
     async def chapter(book_id: str, chapter_id: str, refresh: bool = False, decode_mode: str | None = None):
         return await rl.chapter(book_id, chapter_id, refresh=refresh, decode_mode=decode_mode)
-
-    @app.post("/books/{book_id}/chapters/{chapter_id}/subscribe/quote")
-    async def subscribe_quote(book_id: str, chapter_id: str):
-        return await rl.subscribe_quote(book_id, chapter_id)
-
-    @app.post("/books/{book_id}/chapters/{chapter_id}/subscribe/confirm")
-    async def subscribe_confirm(book_id: str, chapter_id: str, r: SubscribeConfirmReq):
-        return await rl.subscribe_confirm(book_id, chapter_id, r.quote_token, r.idempotency_key)
-
-    @app.post("/books/{book_id}/chapters/{chapter_id}/subscribe/reconcile")
-    async def subscribe_reconcile(book_id: str, chapter_id: str, r: SubscribeReconcileReq | None = None):
-        return await rl.subscribe_reconcile(book_id, chapter_id, tx_id=(r.tx_id if r else None))
-
-    @app.get("/subscribe/ledger")
-    async def subscribe_ledger(limit: int = 20):
-        return rl.subscribe_history(limit=limit)
 
     @app.get("/books/{book_id}/chapters/{chapter_id}/comments")
     async def comments(book_id: str, chapter_id: str, segment: int = -1, page: int = 1, refresh: bool = False):
