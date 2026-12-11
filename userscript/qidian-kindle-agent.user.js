@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.9.0
-// @description  单页请求复用极速评论引擎 + 单章复合字体与 YWQD 混合节点解析 + 书城榜单/搜索/详情抓取与加入书架中继；Web Worker、两阶段预抓与实时进度条。
+// @version      0.10.0
+// @description  单页请求复用极速评论引擎 + 单章复合字体与 YWQD 混合节点解析 + 书城/加入书架与受保护的两阶段单章 VIP 订阅中继；Web Worker、两阶段预抓与实时进度条。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
 // @supportURL   https://github.com/zjsycwmrbig/qidian-kindle/issues
@@ -196,6 +196,36 @@
     waiter.resolve = (ev) => { clearTimeout(timer); resolve(ev); };
     shelfActionWaiters.push(waiter);
   });
+  const subscribeActionWaiters = []; // [{ resolve }, ...] active only during subscribe_confirm
+  const isSubscribeActionUrl = (u) => {
+    const s = String(u || '');
+    if (!/qidian\.com|yuewen\.com/i.test(s) && !s.startsWith('/')) return false;
+    return /ajax\/subscribe|subscribechapter|buychapter|paychapter|order\/subscribe|\/subscribe\/(?:buy|pay|submit|chapter)/i.test(s);
+  };
+  const notifySubscribeAction = (url, text, httpStatus) => {
+    if (!subscribeActionWaiters.length) return;
+    let json = null;
+    try { if (text) json = JSON.parse(text); } catch (e) { /* noop */ }
+    const ev = { url, status: httpStatus, text: String(text || '').slice(0, 800), json };
+    const list = subscribeActionWaiters.splice(0, subscribeActionWaiters.length);
+    for (const w of list) {
+      try { w.resolve(ev); } catch (e) { /* noop */ }
+    }
+  };
+  const waitSubscribeAction = (ms = 8000) => new Promise((resolve) => {
+    const waiter = { resolve: null };
+    const timer = setTimeout(() => {
+      const idx = subscribeActionWaiters.indexOf(waiter);
+      if (idx >= 0) subscribeActionWaiters.splice(idx, 1);
+      resolve(null);
+    }, ms);
+    waiter.resolve = (ev) => { clearTimeout(timer); resolve(ev); };
+    subscribeActionWaiters.push(waiter);
+  });
+  const shouldCaptureUrl = (u) => u.includes('chapterreview')
+    || u.includes('booklist')
+    || (shelfActionWaiters.length > 0 && isShelfActionUrl(u))
+    || (subscribeActionWaiters.length > 0 && isSubscribeActionUrl(u));
   const summaryWaiters = [];    // [resolveFn, ...]
   const idleTried = new Set();  // segments already attempted by idle prefetcher on current URL
   let idleDoneForUrl = '';
@@ -932,6 +962,10 @@
         alog('info', 'hook_shelf_add', `layer=${layer} status=${httpStatus} bytes=${(text || '').length}`);
         notifyShelfAction(url, text, httpStatus);
       }
+      if (subscribeActionWaiters.length > 0 && isSubscribeActionUrl(url)) {
+        alog('info', 'hook_subscribe', `layer=${layer} status=${httpStatus} bytes=${(text || '').length}`);
+        notifySubscribeAction(url, text, httpStatus);
+      }
       if (url.includes('/webcommon/bookshelf/booklist')) {
         if (text) {
           captured.booklist = JSON.parse(text);
@@ -1019,7 +1053,7 @@
     const getUrl = () => String(xhr.responseURL || xhr._qdkUrl || fallbackUrl || '');
     xhr.addEventListener('load', () => {
       const u = getUrl();
-      if (u.includes('chapterreview') || u.includes('booklist') || (shelfActionWaiters.length > 0 && isShelfActionUrl(u))) {
+      if (shouldCaptureUrl(u)) {
         hookStats.matched++;
         const body = readXhrText(xhr);
         if (xhr._qdkProbe?.candidate) xhr._qdkProbe.candidate.credentials = xhr.withCredentials ? 'include' : 'same-origin';
@@ -1220,7 +1254,7 @@
       return origFetch.call(this, target, init).then((resp) => {
         try {
           const u = (resp && resp.url) || url;
-          if (u.includes('chapterreview') || u.includes('booklist') || (shelfActionWaiters.length > 0 && isShelfActionUrl(u))) {
+          if (shouldCaptureUrl(u)) {
             hookStats.matched++;
             resp.clone().text().then((body) => {
               logSizeResponse(probe, resp.status, body);
@@ -1245,7 +1279,7 @@
         const u = String(this.url || '');
         const st = this.status || 200;
         const p = origRespJson.apply(this, arguments);
-        if (u.includes('chapterreview') || u.includes('booklist') || (shelfActionWaiters.length > 0 && isShelfActionUrl(u))) {
+        if (shouldCaptureUrl(u)) {
           hookStats.respProto++;
           p.then((data) => {
             try { record(u, JSON.stringify(data), st, 'resp_json'); } catch (e) { /* noop */ }
@@ -1260,7 +1294,7 @@
         const u = String(this.url || '');
         const st = this.status || 200;
         const p = origRespText.apply(this, arguments);
-        if (u.includes('chapterreview') || u.includes('booklist') || (shelfActionWaiters.length > 0 && isShelfActionUrl(u))) {
+        if (shouldCaptureUrl(u)) {
           hookStats.respProto++;
           p.then((txt) => {
             try { record(u, txt, st, 'resp_text'); } catch (e) { /* noop */ }
@@ -1317,7 +1351,7 @@
 
   const hasCaptcha = () => {
     if (document.readyState === 'loading') return false;
-    if (document.querySelector('#shelfTable, .catalog-volume, main p, header, .header, .nav-wrap, .book-img-text, .rank-view-list, .all-img-list, #result-list, #bookName, .book-info')) return false;
+    if (document.querySelector('#shelfTable, .catalog-volume, .chapter-checkbox, .subscribe-wrap, #j-subscribeWrap, main p, header, .header, .nav-wrap, .book-img-text, .rank-view-list, .all-img-list, #result-list, #bookName, .book-info')) return false;
     const txt = (document.body && document.body.innerText || '').trim();
     if (txt.includes('拖动下方滑块完成拼图') || txt.includes('安全验证')) return true;
     if (txt.length > 300) return false;
@@ -2833,7 +2867,7 @@
     return null;
   };
   const isLoginGateVisible = () => {
-    if (/passport\.yuewen\.com/i.test(location.hostname)) return true;
+    if (/passport\.(?:yuewen|qidian)\.com/i.test(location.hostname)) return true;
     const iframe = document.querySelector('iframe[src*="passport.yuewen.com"], iframe[src*="login"]');
     if (isVisible(iframe)) return true;
     const modal = document.querySelector('.login-box, .yw-login-modal, #j-login-wrap, [class*="login-dialog"]');
@@ -2900,6 +2934,277 @@
   };
 
   // ---- step handlers
+  const executedSubTxIds = new Set();
+  const hasSubTxExecuted = (txId) => {
+    const key = String(txId || '');
+    if (!key) return false;
+    if (executedSubTxIds.has(key)) return true;
+    try { return sessionStorage.getItem('qdk_sub_tx_' + key) === '1'; } catch (e) { return false; }
+  };
+  const markSubTxExecuted = (txId) => {
+    const key = String(txId || '');
+    if (!key) return;
+    executedSubTxIds.add(key);
+    try { sessionStorage.setItem('qdk_sub_tx_' + key, '1'); } catch (e) { /* noop */ }
+  };
+  const firstMatch = (root, selectors) => {
+    if (!root) return null;
+    for (const sel of selectors) {
+      const el = root.querySelector(sel);
+      if (el) return el;
+    }
+    return null;
+  };
+  const isBtnVisible = (el) => {
+    if (!el) return false;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 12 && r.height > 12;
+  };
+  const firstVisibleMatch = (root, selectors) => {
+    if (!root) return null;
+    for (const sel of selectors) {
+      const list = root.querySelectorAll(sel);
+      for (const el of list) {
+        if (isBtnVisible(el)) return el;
+      }
+    }
+    return null;
+  };
+  const parseStrictCoins = (raw) => {
+    if (raw === null || raw === undefined || typeof raw === 'boolean') return null;
+    const s = String(raw).trim();
+    if (!s) return null;
+    const m = s.match(/-?\d[\d,]*(?:\.\d+)?/);
+    if (!m) return null;
+    const tok = m[0].replace(/,/g, '');
+    if (tok.startsWith('-')) return null;
+    if (tok.includes('.')) {
+      const parts = tok.split('.');
+      if (/[1-9]/.test(parts[1] || '')) return null;
+      return parseInt(parts[0], 10);
+    }
+    const n = parseInt(tok, 10);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  };
+  const hasSecondaryVerifyModal = () => {
+    const capFrame = firstMatch(document, [
+      'iframe[src*="captcha"]',
+      '#tcaptcha_iframe',
+      'iframe[src*="verify"]',
+      'iframe[src*="aq.qq.com"]',
+    ]);
+    if (capFrame && isVisible(capFrame)) return 'captcha_modal';
+    const pwd = firstVisibleMatch(document, [
+      '.pay-dialog input[type="password"]',
+      '.modal input[type="password"]',
+      '[class*="verify"] input[type="password"]',
+      '[class*="pay"] input[type="password"]',
+    ]);
+    if (pwd) return 'pay_password';
+    const modals = document.querySelectorAll('.lbf-panel, .modal, .dialog, [class*="verify-dialog"], [class*="safe-dialog"], [class*="captcha"], [class*="pay-modal"], [role="dialog"]');
+    for (const m of modals) {
+      if (!isVisible(m)) continue;
+      const t = (m.innerText || '').trim();
+      if (!t || t.length > 800) continue;
+      if (/滑块|拼图|安全验证/.test(t)) return 'captcha_modal';
+      if (/短信验证|手机验证|验证码/.test(t)) return 'sms_verify';
+      if (/支付密码|输入密码/.test(t)) return 'pay_password';
+      if (/扫码支付|微信支付|支付宝/.test(t)) return 'qr_payment';
+    }
+    return null;
+  };
+  const findAllChapterCheckboxes = () => {
+    const set = new Set();
+    for (const sel of [
+      'input.chapter-checkbox',
+      'input[type="checkbox"][chapter-id]',
+      'input[type="checkbox"][data-chapterid]',
+      'input[type="checkbox"][data-chapter-id]',
+    ]) {
+      for (const el of document.querySelectorAll(sel)) set.add(el);
+    }
+    return Array.from(set);
+  };
+  const findChapterCheckbox = (chapterId) => {
+    const cid = String(chapterId || '').replace(/[^0-9]/g, '');
+    if (!cid) return { inp: null, row: null };
+    const inp = firstMatch(document, [
+      `input.chapter-checkbox[chapter-id="${cid}"]`,
+      `input[type="checkbox"][chapter-id="${cid}"]`,
+      `input[type="checkbox"][data-chapterid="${cid}"]`,
+      `input[type="checkbox"][data-chapter-id="${cid}"]`,
+      `input[type="checkbox"][data-cid="${cid}"]`,
+    ]);
+    if (inp) {
+      return { inp, row: inp.closest('li, tr') || inp.parentElement };
+    }
+    const row = firstMatch(document, [
+      `li[chapter-id="${cid}"]`,
+      `li[data-chapterid="${cid}"]`,
+      `li[data-chapter-id="${cid}"]`,
+      `tr[chapter-id="${cid}"]`,
+    ]);
+    return { inp: row ? row.querySelector('input[type="checkbox"]') : null, row };
+  };
+  const isChapterRowSubscribed = (inp, row) => {
+    if (inp && (inp.disabled || inp.getAttribute('disabled') !== null)) return true;
+    if (!row) return false;
+    const cls = String(row.className || '').toLowerCase();
+    if (cls.includes('subscribed')) return true;
+    return /已订阅/.test(row.textContent || '');
+  };
+  const readChapterRowPrice = (inp, row) => {
+    for (const node of [inp, row]) {
+      if (!node) continue;
+      for (const attr of ['chapter-price', 'data-actual-price', 'data-pay-price', 'data-price', 'data-coins', 'data-coin']) {
+        if (node.hasAttribute(attr)) {
+          return parseStrictCoins(node.getAttribute(attr));
+        }
+      }
+    }
+    if (row) {
+      const pEl = firstMatch(row, ['.actual-price', '.vip-price', '.chapter-price', '.price']);
+      if (pEl) return parseStrictCoins(pEl.textContent);
+      const m = (row.textContent || '').match(/(\d[\d,]*(?:\.\d+)?)\s*(?:起点币|点币|币)/);
+      if (m) return parseStrictCoins(m[1]);
+    }
+    return null;
+  };
+  const findAutoSubscribeCheckbox = () => {
+    const direct = firstMatch(document, [
+      'input[type="checkbox"]#autoSub',
+      'input[type="checkbox"]#j-autoSub',
+      'input[type="checkbox"]#auto-sub',
+      'input[type="checkbox"]#autoSubscribe',
+      'input[type="checkbox"][id*="autoSub" i]',
+      'input[type="checkbox"][name*="autoSub" i]',
+    ]);
+    if (direct) return direct;
+    for (const label of document.querySelectorAll('label')) {
+      if (/自动订阅/.test(label.textContent || '')) {
+        const box = label.querySelector('input[type="checkbox"]') || (label.htmlFor ? document.getElementById(label.htmlFor) : null);
+        if (box && box.type === 'checkbox') return box;
+      }
+    }
+    return null;
+  };
+  const setCheckboxState = async (box, wantChecked) => {
+    if (!box || box.disabled) return false;
+    if (!!box.checked === wantChecked) return true;
+    box.click();
+    await sleep(60);
+    if (!!box.checked === wantChecked) return true;
+    const label = box.closest('label') || (box.id ? document.querySelector(`label[for="${box.id}"]`) : null);
+    if (label) {
+      label.click();
+      await sleep(60);
+    }
+    return !!box.checked === wantChecked;
+  };
+  const findSubscribeSubmitButton = () => {
+    const direct = firstVisibleMatch(document, [
+      '#j-subscribeBtn',
+      '#subscribeBtn',
+      '.subscribe-btn',
+      '.j-subscribe-btn',
+      '.btn-subscribe',
+      '.pay-btn',
+      '.j-pay-btn',
+      'a.red-btn',
+      'button.red-btn',
+    ]);
+    if (direct) return direct;
+    const cands = document.querySelectorAll('a, button, input[type="button"], input[type="submit"]');
+    for (const el of cands) {
+      if (!isBtnVisible(el)) continue;
+      const t = (el.innerText || el.value || '').trim();
+      if (!t || t.length > 24) continue;
+      if (/自动订阅|全部订阅|批量订阅|充值/.test(t)) continue;
+      if (/^(?:确认订阅|立即订阅|订阅|确认支付|立即购买)/.test(t)) return el;
+    }
+    return null;
+  };
+  const readSummaryTotalPrice = (payBtn) => {
+    const el = firstVisibleMatch(document, [
+      '#j-totalPrice',
+      '#totalPrice',
+      '#j-needPay',
+      '.subscribe-bar .total-price',
+      '.subscribe-footer .total-price',
+      '.total-price em',
+      '.total-price',
+      '.need-pay em',
+      '.need-pay',
+      '.pay-price em',
+      '.pay-price',
+    ]);
+    if (el) {
+      const n = parseStrictCoins(el.textContent);
+      if (n !== null) return n;
+    }
+    if (payBtn) {
+      const m = (payBtn.innerText || payBtn.value || '').match(/(\d[\d,]*(?:\.\d+)?)\s*(?:起点币|点币|币)/);
+      if (m) return parseStrictCoins(m[1]);
+    }
+    return null;
+  };
+  const extractSubscribeQuoteFromDom = (chapterId) => {
+    const { inp, row } = findChapterCheckbox(chapterId);
+    const balEl = firstMatch(document, ['#j-balance', '#j-userBalance', '#balance', '.balance-num', '.user-balance', '.account-balance', '.my-coin']);
+    let balance = balEl ? parseStrictCoins(balEl.textContent) : null;
+    if (balance === null) {
+      const bm = ((document.body && document.body.innerText) || '').match(/(?:账户余额|当前余额|可用余额|余额)[：:\s]*([\d,]+)\s*(?:起点币|点币|币)/);
+      if (bm) balance = parseStrictCoins(bm[1]);
+    }
+    const giftEl = firstMatch(document, ['#j-giftBalance', '.gift-balance', '.gift-coin']);
+    let giftBalance = giftEl ? parseStrictCoins(giftEl.textContent) : null;
+    if (giftBalance === null) {
+      const gm = ((document.body && document.body.innerText) || '').match(/赠币[：:\s]*([\d,]+)/);
+      if (gm) giftBalance = parseStrictCoins(gm[1]);
+    }
+    const autoBox = findAutoSubscribeCheckbox();
+    if (!row) {
+      return {
+        found: false,
+        already_subscribed: false,
+        chapter_title: '',
+        price: null,
+        currency: '起点币',
+        balance,
+        gift_balance: giftBalance,
+        auto_subscribe_checked: autoBox ? !!autoBox.checked : null,
+      };
+    }
+    const titleEl = firstMatch(row, ['.chapter-name', '.cname', 'a', 'label']);
+    const rawTitle = (titleEl ? titleEl.textContent : (inp ? (inp.getAttribute('data-title') || inp.getAttribute('title') || '') : ''))
+      .replace(/\s*(?:\d[\d,]*\s*(?:起点币|点币|币)|已订阅)\s*$/, '')
+      .trim();
+    return {
+      found: true,
+      already_subscribed: isChapterRowSubscribed(inp, row),
+      chapter_title: rawTitle.slice(0, 120),
+      price: readChapterRowPrice(inp, row),
+      currency: '起点币',
+      balance,
+      gift_balance: giftBalance,
+      auto_subscribe_checked: autoBox ? !!autoBox.checked : null,
+    };
+  };
+  const readVisibleToast = () => {
+    const el = firstVisibleMatch(document, [
+      '.lbf-light-tip',
+      '.lbf-tip',
+      '.toast',
+      '.qd-toast',
+      '.subscribe-tip',
+      '.error-tip',
+      '[class*="message-box"]',
+      '[class*="toast"]',
+    ]);
+    return el ? (el.innerText || '').trim().slice(0, 160) : '';
+  };
   const handlers = {
     async shelf() {
       if (!(await waitFor(() => document.querySelector('#shelfTable')))) throw new Error('等待书架超时');
@@ -2913,6 +3218,202 @@
     async subscribe() {
       if (!(await waitFor(() => document.querySelector('.chapter-checkbox')))) throw new Error('等待订阅页超时');
       return { html: html() };
+    },
+    async subscribe_quote(step) {
+      const cid = String(step.chapter_id || '');
+      const ok = await waitFor(() => (
+        isLoginGateVisible()
+        || document.querySelector('.chapter-checkbox, input[chapter-id], input[data-chapterid], .no-subscribe, .empty-wrap')
+        || (document.readyState === 'complete' && /请先登录|已全部订阅|暂无可订阅/.test((document.body && document.body.innerText) || ''))
+      ), 10000);
+      if (!ok && document.readyState !== 'complete') throw new Error('等待订阅页加载超时');
+      await sleep(200);
+      if (isLoginGateVisible()) {
+        return { not_logged_in: true, html: '' };
+      }
+      const quote = extractSubscribeQuoteFromDom(cid);
+      alog('info', 'sub_quote_done', `book=${step.book_id} ch=${cid} found=${quote.found} bought=${quote.already_subscribed} price=${quote.price} bal=${quote.balance} auto=${quote.auto_subscribe_checked}`);
+      return { html: html(), quote, not_logged_in: false };
+    },
+    async subscribe_confirm(step) {
+      const bid = String(step.book_id || '');
+      const cid = String(step.chapter_id || '');
+      const txId = String(step.tx_id || '');
+      const expectedPrice = parseStrictCoins(step.expected_price);
+      if (!txId || expectedPrice === null || expectedPrice <= 0) {
+        return { status: 'failed', reason: 'invalid_step', aborted_before_click: true, message: '订阅指令参数无效，已中止' };
+      }
+      const ok = await waitFor(() => (
+        isLoginGateVisible()
+        || hasSecondaryVerifyModal()
+        || findChapterCheckbox(cid).row
+        || document.querySelector('.chapter-checkbox, input[chapter-id], input[data-chapterid]')
+      ), 10000);
+      if (!ok) {
+        return hasSubTxExecuted(txId)
+          ? { status: 'unknown', reason: 'reload_wait_timeout', aborted_before_click: false, message: '提交后页面刷新超时，请核对订阅状态' }
+          : { status: 'failed', reason: 'page_timeout', aborted_before_click: true, message: '等待订阅页超时，未触发扣费' };
+      }
+      if (hasSubTxExecuted(txId)) {
+        const { inp: rInp, row: rRow } = findChapterCheckbox(cid);
+        if (rRow && isChapterRowSubscribed(rInp, rRow)) {
+          return { status: 'confirmed', already_subscribed: false, message: '页面刷新后确认该章节已订阅' };
+        }
+        return { status: 'unknown', reason: 'duplicate_blocked', aborted_before_click: false, message: '检测到该笔交易已执行过点击，已拦截重复提交，请核对订阅状态' };
+      }
+      if (isLoginGateVisible()) {
+        return { status: 'not_logged_in', aborted_before_click: true, message: '起点未登录，请在浏览器登录后重试' };
+      }
+      const preVerify = hasSecondaryVerifyModal();
+      if (preVerify) {
+        return { status: 'needs_browser_action', reason: preVerify, aborted_before_click: true, message: '订阅页出现安全验证弹窗，未点击扣费，请在浏览器完成验证后重试' };
+      }
+      const { inp, row } = findChapterCheckbox(cid);
+      if (!row) {
+        return { status: 'not_found', aborted_before_click: true, message: '订阅页未找到目标章节，未触发扣费' };
+      }
+      if (isChapterRowSubscribed(inp, row)) {
+        return { status: 'already_subscribed', already_subscribed: true, aborted_before_click: true, message: '该章节已订阅，未重复扣费' };
+      }
+      if (!inp) {
+        return { status: 'checkbox_mismatch', aborted_before_click: true, message: '未找到章节勾选框，已中止扣费' };
+      }
+
+      // Uncheck every other enabled chapter checkbox and select ONLY the requested chapter.
+      const allBoxes = findAllChapterCheckboxes();
+      for (const box of allBoxes) {
+        if (box !== inp && !box.disabled && box.checked) {
+          await setCheckboxState(box, false);
+        }
+      }
+      await setCheckboxState(inp, true);
+      await sleep(120);
+      const checkedEnabled = findAllChapterCheckboxes().filter((b) => !b.disabled && b.checked);
+      if (checkedEnabled.length !== 1 || checkedEnabled[0] !== inp) {
+        return {
+          status: 'checkbox_mismatch',
+          aborted_before_click: true,
+          message: `已选章节校验未通过（当前勾选 ${checkedEnabled.length} 章），已中止扣费`,
+        };
+      }
+
+      // Guard against auto-subscribe: keep unchecked; abort if unable to turn off.
+      const autoBox = findAutoSubscribeCheckbox();
+      if (autoBox && autoBox.checked) {
+        const turnedOff = await setCheckboxState(autoBox, false);
+        if (!turnedOff || autoBox.checked) {
+          return {
+            status: 'auto_sub_guard',
+            aborted_before_click: true,
+            auto_subscribe_checked: true,
+            message: '检测到“自动订阅”勾选且无法取消，已中止提交以防后续自动扣费',
+          };
+        }
+      }
+      await sleep(150);
+
+      // Re-verify BOTH row unit price and visible total checkout price right before clicking.
+      const unitPrice = readChapterRowPrice(inp, row);
+      if (unitPrice === null || unitPrice !== expectedPrice) {
+        return {
+          status: 'price_changed',
+          aborted_before_click: true,
+          message: `单章价格校验不一致（报价 ${expectedPrice}，页面 ${unitPrice === null ? '未知' : unitPrice}），已中止扣费`,
+        };
+      }
+      const payBtn = findSubscribeSubmitButton();
+      if (!payBtn) {
+        return { status: 'failed', reason: 'pay_button_missing', aborted_before_click: true, message: '未找到“订阅”提交按钮，已中止扣费' };
+      }
+      const btnText = (payBtn.innerText || payBtn.value || '').trim();
+      if (/余额不足|充值|去充值/.test(btnText)) {
+        return { status: 'insufficient_balance', aborted_before_click: true, message: '账户余额不足（按钮提示充值），已中止扣费' };
+      }
+      const totalPrice = readSummaryTotalPrice(payBtn);
+      if (totalPrice === null || totalPrice !== expectedPrice) {
+        return {
+          status: 'price_changed',
+          aborted_before_click: true,
+          message: `合计金额校验不一致（报价 ${expectedPrice}，合计 ${totalPrice === null ? '无法读取' : totalPrice}），已中止扣费`,
+        };
+      }
+
+      // Final checkbox & verification check immediately before single-shot click.
+      const finalChecked = findAllChapterCheckboxes().filter((b) => !b.disabled && b.checked);
+      if (finalChecked.length !== 1 || finalChecked[0] !== inp) {
+        return { status: 'checkbox_mismatch', aborted_before_click: true, message: '提交前勾选状态发生变化，已中止扣费' };
+      }
+      const postGuardVerify = hasSecondaryVerifyModal();
+      if (postGuardVerify) {
+        return { status: 'needs_browser_action', reason: postGuardVerify, aborted_before_click: true, message: '提交前出现安全验证，未点击扣费' };
+      }
+
+      markSubTxExecuted(txId);
+      const netPromise = waitSubscribeAction(8000);
+      let netEv = null;
+      netPromise.then((ev) => { netEv = ev; });
+      alog('info', 'sub_confirm_click', `tx=${txId} book=${bid} ch=${cid} price=${expectedPrice}`, true);
+      payBtn.click();
+
+      const deadline = Date.now() + 8500;
+      while (Date.now() < deadline) {
+        const curVerify = hasSecondaryVerifyModal();
+        if (curVerify) {
+          return {
+            status: 'needs_browser_action',
+            reason: curVerify,
+            aborted_before_click: false,
+            message: '已触发订阅，浏览器弹出安全验证/支付确认，请在 Mac 浏览器完成操作后核对状态',
+          };
+        }
+        if (isLoginGateVisible()) {
+          return { status: 'not_logged_in', aborted_before_click: false, message: '登录状态已失效，请在浏览器重新登录并核对状态' };
+        }
+        const latest = findChapterCheckbox(cid);
+        if (latest.row && isChapterRowSubscribed(latest.inp, latest.row)) {
+          alog('info', 'sub_confirm_ok', `tx=${txId} via=dom`, true);
+          return { status: 'confirmed', already_subscribed: false, message: `订阅成功（${expectedPrice} 起点币）` };
+        }
+        if (netEv) {
+          const j = netEv.json || {};
+          const code = typeof j.code === 'number' ? j.code : (typeof j.ret === 'number' ? j.ret : null);
+          const msg = String(j.msg || j.message || (j.data && j.data.msg) || '');
+          if (netEv.status >= 200 && netEv.status < 300 && code === 0) {
+            alog('info', 'sub_confirm_ok', `tx=${txId} via=net`, true);
+            return { status: 'confirmed', already_subscribed: /已订阅|已购/.test(msg), message: msg || `订阅成功（${expectedPrice} 起点币）` };
+          }
+          if (/验证|滑块|短信|密码|扫码/.test(msg)) {
+            return { status: 'needs_browser_action', reason: 'verify_response', aborted_before_click: false, message: msg || '需要在浏览器完成二次验证' };
+          }
+          if (/余额不足|点币不足|起点币不足/.test(msg)) {
+            return { status: 'insufficient_balance', definitive_failure: true, message: msg || '账户余额不足' };
+          }
+          if (/未登录|请登录/.test(msg)) {
+            return { status: 'not_logged_in', definitive_failure: true, message: msg || '起点未登录' };
+          }
+          if (/已订阅|已购|重复订阅/.test(msg)) {
+            return { status: 'already_subscribed', already_subscribed: true, message: msg || '该章节已订阅' };
+          }
+          if (code !== null && code !== 0 && msg) {
+            return { status: 'unknown', reason: `net_code_${code}`, aborted_before_click: false, message: `订阅接口返回异常（${msg}），请核对订阅状态确认是否扣费` };
+          }
+          netEv = null;
+        }
+        const toast = readVisibleToast();
+        if (toast) {
+          if (/订阅成功|购买成功/.test(toast)) {
+            return { status: 'confirmed', already_subscribed: false, message: toast };
+          }
+          if (/余额不足|点币不足|起点币不足/.test(toast)) {
+            return { status: 'insufficient_balance', definitive_failure: true, message: toast };
+          }
+          if (/验证|短信|支付密码/.test(toast)) {
+            return { status: 'needs_browser_action', reason: 'verify_toast', aborted_before_click: false, message: toast };
+          }
+        }
+        await sleep(250);
+      }
+      return { status: 'unknown', reason: 'confirm_observe_timeout', aborted_before_click: false, message: '已点击订阅按钮，但 8.5 秒内未观察到明确结果，请点击“核对订阅状态”' };
     },
     async chapter(step, jobId) {
       if (!(await waitFor(() => document.querySelector('main p')))) throw new Error('等待正文超时');
@@ -3203,6 +3704,12 @@
         return false;
       }
       if (hasCaptcha()) {
+        if (step.kind === 'subscribe_confirm') {
+          const capPayload = { status: 'needs_browser_action', reason: 'captcha_before_click', aborted_before_click: true, message: '订阅页出现安全验证，已取消点击扣费，请在 Mac 浏览器完成验证后重试' };
+          await api('POST', '/agent/result', { job_id: job.job_id, ok: true, payload: capPayload, worker_id: WORKER_ID }, 25000);
+          setBadge('订阅因安全验证已中止', true);
+          return false;
+        }
         setBadge('出现验证码，请手动完成', true);
         if (reportedCaptcha !== job.job_id) {
           reportedCaptcha = job.job_id;
@@ -3218,7 +3725,7 @@
       try { payload = await fn(step, job.job_id); } catch (e) { error = String(e && e.message || e); }
       if (error) alog('error', 'step_err', `jid=${job.job_id} kind=${step.kind} ms=${Date.now() - t0} hidden=${document.hidden} dom=${document.getElementsByTagName('*').length} heap=${memInfo()} err=${error}`, true);
       else alog('info', 'step_ok', `jid=${job.job_id} kind=${step.kind} ms=${Date.now() - t0} sum=${!!(payload && payload.reviewsummary)} cmt=${payload && payload.comments ? Object.keys(payload.comments).length : (payload && payload.reviewlists ? payload.reviewlists.length : 0)} heap=${memInfo()}`, true);
-      if (!error && hasCaptcha()) {
+      if (!error && step.kind !== 'subscribe_confirm' && hasCaptcha()) {
         setBadge('出现验证码，请手动完成', true);
         if (reportedCaptcha !== job.job_id) {
           reportedCaptcha = job.job_id;
@@ -3236,7 +3743,7 @@
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', `v0.9.0 mode=${cfg.commentMode} simDisabled=${SIMULATE_MODE_DISABLED} timerWorker=${!!timerWorker} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
+  alog('info', 'boot', `v0.10.0 mode=${cfg.commentMode} simDisabled=${SIMULATE_MODE_DISABLED} timerWorker=${!!timerWorker} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }

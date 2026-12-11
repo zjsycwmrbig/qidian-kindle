@@ -466,8 +466,43 @@ function Reader:open(book_id, chapter_id, book_title, force_refresh)
             makeMeta(book_id, ch, book_title))
         if not path then return nil, tostring(meta) end
         return { path = path, meta = meta }
-    end, label, function(res, err)
+    end, label, function(res, err, code)
         if not res or not res.path then
+            if code == "locked" then
+                local ch_title
+                local toc = Cache.getToc(book_id)
+                if toc and type(toc.volumes) == "table" then
+                    local target = tostring(chapter_id)
+                    for _i, v in ipairs(toc.volumes) do
+                        for _j, citem in ipairs(v.chapters or {}) do
+                            if tostring(citem.chapter_id) == target then
+                                ch_title = citem.title
+                                break
+                            end
+                        end
+                        if ch_title then break end
+                    end
+                end
+                local ConfirmBox = require("ui/widget/confirmbox")
+                local self_ref = self
+                UIManager:show(ConfirmBox:new{
+                    text = _("该章节为 VIP 未订阅章节，是否通过 Mac 浏览器获取单章订阅报价？"),
+                    ok_text = _("获取报价"),
+                    cancel_text = _("取消"),
+                    ok_callback = function()
+                        require("qidian.subscribe").start({
+                            book_id = book_id,
+                            chapter_id = chapter_id,
+                            book_title = book_title,
+                            chapter_title = ch_title,
+                            on_unlocked = function()
+                                self_ref:open(book_id, chapter_id, book_title, true)
+                            end,
+                        })
+                    end,
+                })
+                return
+            end
             UIManager:show(InfoMessage:new{ text = _("章节加载失败: ") .. tostring(err) })
             return
         end

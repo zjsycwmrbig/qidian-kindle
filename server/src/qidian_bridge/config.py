@@ -19,6 +19,28 @@ def normalize_ocr_backend(value: str | None, default: str = "auto") -> str:
     return backend if backend in VALID_OCR_BACKENDS else default
 
 
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        return default
+    return max(lo, min(hi, val))
+
+
+def _env_float(name: str, default: float, lo: float, hi: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return default
+    return max(lo, min(hi, val))
+
+
 @dataclass(frozen=True)
 class Settings:
     host: str = "0.0.0.0"
@@ -38,6 +60,11 @@ class Settings:
     ocr_backend: str = "auto"              # auto | rapidocr | vision | none
     ocr_min_confidence: float = 0.80       # minimum per-glyph OCR confidence
     ocr_max_low_conf_ratio: float = 0.05   # auto-mode fallback threshold to composite font
+    # Guarded single-chapter VIP subscription (env-only; cannot be widened remotely from Kindle)
+    enable_subscribe: bool = False         # QD_ENABLE_SUBSCRIBE=1 (also requires QD_TOKEN to be set)
+    subscribe_max_coins: int = 50          # QD_SUBSCRIBE_MAX_COINS (per single chapter cap)
+    subscribe_daily_max_coins: int = 300   # QD_SUBSCRIBE_DAILY_MAX_COINS (daily cumulative cap)
+    subscribe_quote_ttl: float = 90.0      # QD_SUBSCRIBE_QUOTE_TTL (seconds before quote expires)
 
     @staticmethod
     def from_env() -> "Settings":
@@ -60,4 +87,8 @@ class Settings:
             ocr_backend=normalize_ocr_backend(os.getenv("QD_OCR_BACKEND", "auto")),
             ocr_min_confidence=float(os.getenv("QD_OCR_MIN_CONFIDENCE", "0.80")),
             ocr_max_low_conf_ratio=float(os.getenv("QD_OCR_MAX_LOW_CONF_RATIO", "0.05")),
+            enable_subscribe=os.getenv("QD_ENABLE_SUBSCRIBE", "0").strip() == "1",
+            subscribe_max_coins=_env_int("QD_SUBSCRIBE_MAX_COINS", 50, 1, 10000),
+            subscribe_daily_max_coins=_env_int("QD_SUBSCRIBE_DAILY_MAX_COINS", 300, 1, 100000),
+            subscribe_quote_ttl=_env_float("QD_SUBSCRIBE_QUOTE_TTL", 90.0, 15.0, 600.0),
         )

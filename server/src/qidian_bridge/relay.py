@@ -17,6 +17,7 @@ import json
 import logging
 import random
 import re
+import secrets
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -28,7 +29,7 @@ from . import decoder as glyph_decoder
 from . import fonts as font_compositor
 from . import parsers
 from .config import Settings, VALID_DECODE_MODES, normalize_decode_mode
-from .errors import AgentOffline, BadRequest, Locked, NotFound, NotLoggedIn, Upstream
+from .errors import AgentOffline, BadRequest, Conflict, Forbidden, Locked, NotFound, NotLoggedIn, Upstream
 
 log = logging.getLogger("qidian.relay")
 
@@ -50,6 +51,7 @@ class Job:
     deadline: float = 0.0
     future: asyncio.Future = field(default_factory=lambda: asyncio.get_event_loop().create_future())
     captcha_extended: bool = False
+    allow_failover: bool = True
 
 
 class Relay:
@@ -78,8 +80,11 @@ class Relay:
         self._replay_leader: tuple[str, float] | None = None  # (worker_id, expire_ts)
         self.decode_mode: str = normalize_decode_mode(settings.decode_mode, "auto")
         self.glyph_store = glyph_decoder.GlyphStore(settings.cache_dir)
+        self._subscribe_quotes: dict[str, dict[str, Any]] = {}
+        self._subscribe_ledger: list[dict[str, Any]] = []
         self._load_runtime_settings()
         self._load_batch_state()
+        self._load_subscribe_ledger()
 
     # ------------------------------------------------------------ status
     @property
@@ -160,6 +165,7 @@ class Relay:
             "glyph_cache_size": self.glyph_store.size(),
             "ocr_min_confidence": self.s.ocr_min_confidence,
             "ocr_max_low_conf_ratio": self.s.ocr_max_low_conf_ratio,
+            "subscribe": self.subscribe_status(),
         }
 
     def set_decode_mode(self, mode: str) -> dict[str, Any]:
@@ -570,7 +576,7 @@ class Relay:
         if j and j.current is not None:
             now = time.time()
             # Failover if assigned tab went silent > 25s (and not waiting on manual captcha)
-            if j.worker_id and j.worker_id != worker_id and j.state != "captcha":
+            if j.allow_failover and j.worker_id and j.worker_id != worker_id and j.state != "captcha":
                 if j.last_worker_activity > 0 and now - j.last_worker_activity > 25:
                     log.warning("foreground job failover jid=%s from=%s to=%s", j.id, j.worker_id, worker_id)
                     j.worker_id = None
@@ -638,8 +644,11 @@ class Relay:
         return picked or {"idle": True}
 
     def agent_navigate(self, job_id: str, worker_id: str | None = None) -> dict[str, Any]:
-        self._touch_worker(worker_id)
-        valid = (self.job and self.job.id == job_id) or (job_id in self._leases)
+        wid = self._touch_worker(worker_id)
+        fg_match = bool(self.job and self.job.id == job_id)
+        if fg_match and self.job and not self.job.allow_failover and self.job.worker_id and self.job.worker_id != wid:
+            return {"ok": False, "wait": 2}
+        valid = fg_match or (job_id in self._leases)
         if not valid:
             return {"ok": False, "wait": 2}
         if self._batch_captcha and job_id in self._leases:
@@ -659,6 +668,8 @@ class Relay:
         wid = self._touch_worker(worker_id)
         now = time.time()
         if self.job and self.job.id == job_id:
+            if not self.job.allow_failover and self.job.worker_id and self.job.worker_id != wid:
+                return
             self.job.last_worker_activity = now
             if state == "captcha":
                 self.job.state = "captcha"
@@ -958,6 +969,9 @@ class Relay:
         j = self.job
         if not j or j.id != job_id or j.future.done():
             return
+        if not j.allow_failover and j.worker_id and j.worker_id != wid:
+            log.warning("ignore foreign worker result jid=%s kind=%s owner=%s got=%s", job_id, j.kind, j.worker_id, wid)
+            return
         j.last_worker_activity = time.time()
         if not ok:
             log.warning("fg fail jid=%s kind=%s wid=%s err=%s", job_id, j.kind, wid, error)
@@ -1144,13 +1158,21 @@ class Relay:
         return {"book_id": book_id, "chapters": chapters, "comments": comments}
 
     # ------------------------------------------------------------ foreground Kindle requests
-    async def run(self, kind: str, first: Step, next_step: NextStep) -> list[dict[str, Any]]:
+    async def run(
+        self,
+        kind: str,
+        first: Step,
+        next_step: NextStep,
+        *,
+        allow_failover: bool = True,
+        timeout: float | None = None,
+    ) -> list[dict[str, Any]]:
         if not self.agent_online:
             raise AgentOffline("浏览器脚本未连接:请在 Mac 浏览器里打开起点网页并启用油猴脚本")
         async with self._lock:
-            job = Job(kind, first, next_step)
+            job = Job(kind, first, next_step, allow_failover=allow_failover)
             job.current = first
-            job.deadline = time.time() + self.s.job_timeout
+            job.deadline = time.time() + (timeout if timeout is not None else self.s.job_timeout)
             self.job = job
             self._job_event.set()
             try:
@@ -1464,6 +1486,542 @@ class Relay:
             "in_shelf": True,
             "already_in_shelf": already,
             "message": str(p.get("message") or ("本书已在书架中" if already else "已加入书架")),
+        }
+
+
+    # ------------------------------------------------------------ guarded VIP single-chapter subscribe
+    _IDEM_RE = re.compile(r"^[A-Za-z0-9_.:-]{8,80}$")
+    _UNRESOLVED_SUB_STATES = ("DISPATCHED", "UNKNOWN", "NEEDS_BROWSER_ACTION")
+
+    def _subscribe_ledger_file(self) -> Path | None:
+        return (self.s.cache_dir / "subscribe_ledger.json") if self.s.cache_dir else None
+
+    @staticmethod
+    def _today_key(ts: float | None = None) -> str:
+        return time.strftime("%Y-%m-%d", time.localtime(ts if ts is not None else time.time()))
+
+    def _load_subscribe_ledger(self) -> None:
+        p = self._subscribe_ledger_file()
+        if not p or not p.is_file():
+            return
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except Exception as e:  # noqa: BLE001
+            log.warning("subscribe ledger load failed: %s", e)
+            return
+        if not isinstance(raw, list):
+            return
+        dirty = False
+        now = time.time()
+        items: list[dict[str, Any]] = []
+        for entry in raw:
+            if not isinstance(entry, dict) or not entry.get("tx_id"):
+                continue
+            if entry.get("status") == "DISPATCHED":
+                entry["status"] = "UNKNOWN"
+                entry["reason"] = "bridge_restarted_while_dispatched"
+                entry["message"] = "中转服务在订阅等待期间重启，无法确认扣费结果，请先核对订阅状态"
+                entry["updated_at"] = now
+                dirty = True
+            items.append(entry)
+        self._subscribe_ledger = items
+        if dirty:
+            self._save_subscribe_ledger()
+
+    def _save_subscribe_ledger(self) -> None:
+        # Keep unresolved entries plus most recent 200 terminal records.
+        unresolved = [x for x in self._subscribe_ledger if x.get("status") in self._UNRESOLVED_SUB_STATES]
+        terminal = [x for x in self._subscribe_ledger if x.get("status") not in self._UNRESOLVED_SUB_STATES][-200:]
+        merged = sorted(unresolved + terminal, key=lambda x: float(x.get("created_at") or 0))
+        self._subscribe_ledger = merged
+        p = self._subscribe_ledger_file()
+        if not p:
+            return
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(p)
+        except Exception as e:  # noqa: BLE001
+            log.warning("subscribe ledger save failed: %s", e)
+
+    def _prune_subscribe_quotes(self) -> None:
+        now = time.time()
+        expired = [k for k, v in self._subscribe_quotes.items() if float(v.get("expires_at") or 0) <= now]
+        for k in expired:
+            self._subscribe_quotes.pop(k, None)
+        while len(self._subscribe_quotes) > 64:
+            oldest = min(self._subscribe_quotes.items(), key=lambda kv: float(kv[1].get("created_at") or 0))[0]
+            self._subscribe_quotes.pop(oldest, None)
+
+    def _find_unresolved_sub_tx(self, book_id: str, chapter_id: str) -> dict[str, Any] | None:
+        bid, cid = str(book_id), str(chapter_id)
+        for tx in reversed(self._subscribe_ledger):
+            if str(tx.get("book_id")) == bid and str(tx.get("chapter_id")) == cid:
+                if tx.get("status") in self._UNRESOLVED_SUB_STATES:
+                    return tx
+        return None
+
+    def _find_sub_tx_by_idem(self, key: str) -> dict[str, Any] | None:
+        for tx in reversed(self._subscribe_ledger):
+            if tx.get("idempotency_key") == key:
+                return tx
+        return None
+
+    def _find_sub_tx_by_id(self, tx_id: str) -> dict[str, Any] | None:
+        for tx in reversed(self._subscribe_ledger):
+            if tx.get("tx_id") == tx_id:
+                return tx
+        return None
+
+    def subscribe_status(self) -> dict[str, Any]:
+        today = self._today_key()
+        spent = sum(
+            int(tx.get("charged_coins") or 0)
+            for tx in self._subscribe_ledger
+            if tx.get("day") == today and tx.get("status") == "CONFIRMED"
+        )
+        pending = sum(
+            int(tx.get("expected_price") or 0)
+            for tx in self._subscribe_ledger
+            if tx.get("day") == today and tx.get("status") in self._UNRESOLVED_SUB_STATES
+        )
+        unresolved = sum(1 for tx in self._subscribe_ledger if tx.get("status") in self._UNRESOLVED_SUB_STATES)
+        enabled = bool(self.s.enable_subscribe)
+        has_token = bool(self.s.token)
+        ready = enabled and has_token
+        reason = None if ready else ("disabled" if not enabled else "token_required")
+        return {
+            "enabled": enabled,
+            "token_configured": has_token,
+            "ready": ready,
+            "disabled_reason": reason,
+            "max_coins": int(self.s.subscribe_max_coins),
+            "daily_max_coins": int(self.s.subscribe_daily_max_coins),
+            "daily_spent": spent,
+            "daily_pending": pending,
+            "daily_remaining": max(0, int(self.s.subscribe_daily_max_coins) - spent - pending),
+            "quote_ttl": int(self.s.subscribe_quote_ttl),
+            "unresolved_count": unresolved,
+        }
+
+    def _require_subscribe_ready(self) -> None:
+        if not self.s.enable_subscribe:
+            raise Forbidden(
+                "VIP 订阅功能未启用：请在启动中转服务时设置 QD_ENABLE_SUBSCRIBE=1 并配置 QD_TOKEN",
+                code="subscribe_disabled",
+            )
+        if not self.s.token:
+            raise Forbidden(
+                "安全限制：启用 VIP 订阅前必须配置 QD_TOKEN，防止局域网未授权扣费",
+                code="subscribe_token_required",
+            )
+
+    def _mark_chapter_subscribed_in_cache(self, book_id: str, chapter_id: str) -> None:
+        bid, cid = str(book_id), str(chapter_id)
+        self._invalidate_cache(("ch", bid, cid))
+        toc = self._cached(("toc", bid), 86400 * 30)
+        if isinstance(toc, dict) and isinstance(toc.get("volumes"), list):
+            changed = False
+            for vol in toc["volumes"]:
+                for ch in vol.get("chapters") or []:
+                    if str(ch.get("chapter_id")) == cid and not ch.get("subscribed"):
+                        ch["subscribed"] = True
+                        changed = True
+            if changed:
+                self._store(("toc", bid), toc)
+
+    def _format_tx_response(self, tx: dict[str, Any], *, replayed: bool = False) -> dict[str, Any]:
+        st_upper = str(tx.get("status") or "UNKNOWN").upper()
+        already = bool(tx.get("already_subscribed"))
+        st_lower = "already_subscribed" if (st_upper == "CONFIRMED" and already) else st_upper.lower()
+        return {
+            "ok": st_upper == "CONFIRMED",
+            "tx_id": tx.get("tx_id"),
+            "idempotency_key": tx.get("idempotency_key"),
+            "book_id": tx.get("book_id"),
+            "chapter_id": tx.get("chapter_id"),
+            "chapter_title": tx.get("chapter_title") or "",
+            "status": st_lower,
+            "subscribed": st_upper == "CONFIRMED",
+            "already_subscribed": already,
+            "expected_price": tx.get("expected_price"),
+            "charged_coins": int(tx.get("charged_coins") or 0),
+            "currency": tx.get("currency") or "起点币",
+            "reason": tx.get("reason") or "",
+            "message": tx.get("message") or "",
+            "aborted_before_click": bool(tx.get("aborted_before_click")),
+            "reconciled": bool(tx.get("reconciled")),
+            "replayed": replayed,
+            "subscribe": self.subscribe_status(),
+        }
+
+    async def subscribe_quote(self, book_id: str, chapter_id: str) -> dict[str, Any]:
+        self._require_subscribe_ready()
+        self._check_id(book_id, chapter_id)
+        bid, cid = str(book_id), str(chapter_id)
+        self._prune_subscribe_quotes()
+
+        prev = self._find_unresolved_sub_tx(bid, cid)
+        if prev is not None:
+            raise Conflict(
+                "本章存在待核对的订阅记录，请先核对订阅状态后再重新获取报价",
+                code="reconcile_required",
+                details={
+                    "tx_id": prev.get("tx_id"),
+                    "tx_status": str(prev.get("status") or "").lower(),
+                    "reason": prev.get("reason") or "",
+                    "book_id": bid,
+                    "chapter_id": cid,
+                },
+            )
+
+        step = {
+            "kind": "subscribe_quote",
+            "url": f"https://book.qidian.com/subscribe/{bid}",
+            "book_id": bid,
+            "chapter_id": cid,
+        }
+        res = await self.run("subscribe_quote", step, lambda r: None)
+        p = res[0]
+        if p.get("not_logged_in"):
+            raise NotLoggedIn("起点未登录，请在 Mac 浏览器登录后再订阅")
+        parsed = parsers.parse_subscribe_quote(p.get("html") or "", bid, cid)
+        q = parsers.merge_subscribe_quote(parsed, p.get("quote"))
+        if q.get("login_required") and not q.get("found"):
+            raise NotLoggedIn("起点未登录，请在 Mac 浏览器登录后再订阅")
+        if not q.get("found"):
+            raise NotFound("订阅页未找到该章节（可能为免费章节或页面结构已变更）")
+        if q.get("already_subscribed"):
+            self._mark_chapter_subscribed_in_cache(bid, cid)
+            return {
+                "status": "already_subscribed",
+                "subscribed": True,
+                "can_confirm": False,
+                "book_id": bid,
+                "chapter_id": cid,
+                "chapter_title": q.get("chapter_title") or "",
+                "quote_token": None,
+                "expires_in": 0,
+                "message": "该章节已订阅，可直接阅读",
+            }
+
+        sub_st = self.subscribe_status()
+        price = q.get("price")
+        balance = q.get("balance")
+        currency = q.get("currency") or "起点币"
+        block_code: str | None = None
+        block_reason: str | None = None
+        if q.get("price_conflict"):
+            block_code = "price_conflict"
+            block_reason = "页面与 DOM 读取到的章节价格不一致，已拒绝自动报价，请在浏览器确认"
+        elif price is None or price <= 0:
+            block_code = "price_unreadable"
+            block_reason = "未能可靠读取本章价格，请在 Mac 浏览器手动订阅"
+        elif price > sub_st["max_coins"]:
+            block_code = "exceeds_max_coins"
+            block_reason = f"本章价格 {price} {currency} 超过单章上限 {sub_st['max_coins']} {currency}"
+        elif price > sub_st["daily_remaining"]:
+            block_code = "exceeds_daily_cap"
+            block_reason = (
+                f"本章价格 {price} {currency} 超过今日剩余额度 {sub_st['daily_remaining']} {currency}"
+                f"（日限 {sub_st['daily_max_coins']} {currency}）"
+            )
+        elif balance is not None and balance < price:
+            block_code = "insufficient_balance"
+            block_reason = f"账户余额不足（当前 {balance} {currency}，需 {price} {currency}），请先在起点充值"
+
+        can_confirm = block_code is None
+        quote_token: str | None = None
+        expires_in = 0
+        if can_confirm:
+            now = time.time()
+            ttl = float(self.s.subscribe_quote_ttl)
+            quote_token = secrets.token_urlsafe(24)
+            self._subscribe_quotes[quote_token] = {
+                "book_id": bid,
+                "chapter_id": cid,
+                "chapter_title": q.get("chapter_title") or "",
+                "price": int(price),
+                "currency": currency,
+                "balance": balance,
+                "auto_subscribe_checked": q.get("auto_subscribe_checked"),
+                "created_at": now,
+                "expires_at": now + ttl,
+            }
+            expires_in = int(ttl)
+
+        return {
+            "status": "quoted" if can_confirm else "blocked",
+            "subscribed": False,
+            "can_confirm": can_confirm,
+            "block_code": block_code,
+            "block_reason": block_reason,
+            "book_id": bid,
+            "chapter_id": cid,
+            "chapter_title": q.get("chapter_title") or "",
+            "price": price,
+            "original_price": q.get("original_price"),
+            "currency": currency,
+            "balance": balance,
+            "gift_balance": q.get("gift_balance"),
+            "auto_subscribe_checked": q.get("auto_subscribe_checked"),
+            "quote_token": quote_token,
+            "expires_in": expires_in,
+            "max_coins": sub_st["max_coins"],
+            "daily_max_coins": sub_st["daily_max_coins"],
+            "daily_spent": sub_st["daily_spent"],
+            "daily_pending": sub_st["daily_pending"],
+            "daily_remaining": sub_st["daily_remaining"],
+        }
+
+    async def subscribe_confirm(
+        self,
+        book_id: str,
+        chapter_id: str,
+        quote_token: str,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        self._require_subscribe_ready()
+        self._check_id(book_id, chapter_id)
+        bid, cid = str(book_id), str(chapter_id)
+        idem = str(idempotency_key or "").strip()
+        if not self._IDEM_RE.fullmatch(idem):
+            raise BadRequest("非法 idempotency_key（需 8–80 位字母/数字/_.:-）")
+
+        existing = self._find_sub_tx_by_idem(idem)
+        if existing is not None:
+            if str(existing.get("book_id")) != bid or str(existing.get("chapter_id")) != cid:
+                raise Conflict("idempotency_key 已被其他章节占用", code="idempotency_conflict")
+            return self._format_tx_response(existing, replayed=True)
+
+        prev = self._find_unresolved_sub_tx(bid, cid)
+        if prev is not None:
+            raise Conflict(
+                "本章存在待核对的订阅记录，请先核对订阅状态，切勿重复扣费",
+                code="reconcile_required",
+                details={
+                    "tx_id": prev.get("tx_id"),
+                    "tx_status": str(prev.get("status") or "").lower(),
+                    "reason": prev.get("reason") or "",
+                    "book_id": bid,
+                    "chapter_id": cid,
+                },
+            )
+
+        if not self.agent_online:
+            raise AgentOffline("浏览器脚本未连接:请在 Mac 浏览器里打开起点网页并启用油猴脚本")
+
+        self._prune_subscribe_quotes()
+        tok = str(quote_token or "").strip()
+        q = self._subscribe_quotes.pop(tok, None)
+        if (
+            q is None
+            or q.get("book_id") != bid
+            or q.get("chapter_id") != cid
+            or time.time() > float(q.get("expires_at") or 0)
+        ):
+            raise Conflict("报价已失效、不匹配或已使用，请重新获取报价", code="quote_expired")
+
+        price = int(q["price"])
+        currency = str(q.get("currency") or "起点币")
+        sub_st = self.subscribe_status()
+        if price > sub_st["max_coins"]:
+            raise Conflict(
+                f"本章价格 {price} {currency} 超过单章上限 {sub_st['max_coins']} {currency}",
+                code="cap_exceeded",
+            )
+        if price > sub_st["daily_remaining"]:
+            raise Conflict(
+                f"本章价格 {price} {currency} 超过今日剩余额度 {sub_st['daily_remaining']} {currency}",
+                code="cap_exceeded",
+            )
+
+        now = time.time()
+        tx_id = f"sub_{uuid.uuid4().hex[:12]}"
+        tx: dict[str, Any] = {
+            "tx_id": tx_id,
+            "idempotency_key": idem,
+            "book_id": bid,
+            "chapter_id": cid,
+            "chapter_title": q.get("chapter_title") or "",
+            "expected_price": price,
+            "charged_coins": 0,
+            "currency": currency,
+            "status": "DISPATCHED",
+            "reason": "",
+            "message": "",
+            "already_subscribed": False,
+            "reconciled": False,
+            "aborted_before_click": False,
+            "auto_subscribe_checked": q.get("auto_subscribe_checked"),
+            "created_at": now,
+            "updated_at": now,
+            "day": self._today_key(now),
+        }
+        # Persist DISPATCHED synchronously before dispatching to the browser (zero double-charge window).
+        self._subscribe_ledger.append(tx)
+        self._save_subscribe_ledger()
+        log.info("subscribe_dispatched tx=%s book=%s ch=%s price=%d", tx_id, bid, cid, price)
+
+        step = {
+            "kind": "subscribe_confirm",
+            "url": f"https://book.qidian.com/subscribe/{bid}",
+            "book_id": bid,
+            "chapter_id": cid,
+            "expected_price": price,
+            "tx_id": tx_id,
+        }
+        try:
+            res = await self.run(
+                "subscribe_confirm",
+                step,
+                lambda r: None,
+                allow_failover=False,
+                timeout=min(float(self.s.job_timeout), 60.0),
+            )
+        except AgentOffline:
+            tx["status"] = "FAILED"
+            tx["reason"] = "agent_offline"
+            tx["aborted_before_click"] = True
+            tx["message"] = "浏览器脚本离线，订阅指令未发出"
+            tx["updated_at"] = time.time()
+            self._save_subscribe_ledger()
+            raise
+        except Exception as e:  # noqa: BLE001
+            tx["status"] = "UNKNOWN"
+            tx["reason"] = "timeout_or_dispatch_error"
+            tx["aborted_before_click"] = False
+            tx["message"] = f"等待浏览器响应异常（{getattr(e, 'message', str(e))}），无法确认是否已扣费，请先核对订阅状态"
+            tx["updated_at"] = time.time()
+            self._save_subscribe_ledger()
+            log.warning("subscribe_unknown tx=%s book=%s ch=%s err=%s", tx_id, bid, cid, e)
+            return self._format_tx_response(tx)
+
+        p = res[0] if res else {}
+        outcome = str(p.get("status") or "unknown").strip().lower()
+        already = bool(p.get("already_subscribed")) or outcome == "already_subscribed"
+        aborted = bool(p.get("aborted_before_click"))
+        reason = str(p.get("reason") or outcome)
+        msg = str(p.get("message") or "")
+        if isinstance(p.get("auto_subscribe_checked"), bool):
+            tx["auto_subscribe_checked"] = p["auto_subscribe_checked"]
+        tx["updated_at"] = time.time()
+
+        if outcome in ("confirmed", "already_subscribed"):
+            tx["status"] = "CONFIRMED"
+            tx["already_subscribed"] = already
+            tx["charged_coins"] = 0 if already else price
+            tx["reason"] = "already_subscribed" if already else "confirmed"
+            tx["message"] = msg or ("该章节已订阅，未重复扣费" if already else f"订阅成功（{price} {currency}）")
+            self._mark_chapter_subscribed_in_cache(bid, cid)
+        elif outcome == "needs_browser_action":
+            tx["status"] = "NEEDS_BROWSER_ACTION"
+            tx["aborted_before_click"] = aborted
+            tx["reason"] = reason
+            tx["message"] = msg or "请在 Mac 浏览器中完成安全验证或支付确认，然后核对订阅状态"
+        elif outcome in ("price_changed", "auto_sub_guard", "checkbox_mismatch", "insufficient_balance", "not_logged_in", "not_found") and (aborted or p.get("definitive_failure") is True):
+            tx["status"] = "FAILED"
+            tx["aborted_before_click"] = aborted
+            tx["reason"] = reason
+            tx["message"] = msg or f"已中止订阅（{reason}），未发生扣费"
+        elif outcome == "failed" and (aborted or p.get("definitive_failure") is True):
+            tx["status"] = "FAILED"
+            tx["aborted_before_click"] = aborted
+            tx["reason"] = reason
+            tx["message"] = msg or "订阅未成功，未发生扣费"
+        else:
+            tx["status"] = "UNKNOWN"
+            tx["aborted_before_click"] = False
+            tx["reason"] = reason or "ambiguous_result"
+            tx["message"] = msg or "已触发订阅提交，但未能确认扣费结果，请先核对订阅状态"
+
+        self._save_subscribe_ledger()
+        log.info(
+            "subscribe_finished tx=%s book=%s ch=%s status=%s reason=%s charged=%d",
+            tx_id, bid, cid, tx["status"], tx["reason"], tx["charged_coins"],
+        )
+        return self._format_tx_response(tx)
+
+    async def subscribe_reconcile(self, book_id: str, chapter_id: str, tx_id: str | None = None) -> dict[str, Any]:
+        self._require_subscribe_ready()
+        self._check_id(book_id, chapter_id)
+        bid, cid = str(book_id), str(chapter_id)
+
+        step = {
+            "kind": "subscribe_quote",
+            "url": f"https://book.qidian.com/subscribe/{bid}",
+            "book_id": bid,
+            "chapter_id": cid,
+        }
+        res = await self.run("subscribe_reconcile", step, lambda r: None)
+        p = res[0]
+        if p.get("not_logged_in"):
+            raise NotLoggedIn("起点未登录，请在 Mac 浏览器登录后再核对")
+        parsed = parsers.parse_subscribe_quote(p.get("html") or "", bid, cid)
+        q = parsers.merge_subscribe_quote(parsed, p.get("quote"))
+        if q.get("login_required") and not q.get("found"):
+            raise NotLoggedIn("起点未登录，请在 Mac 浏览器登录后再核对")
+        if not q.get("found"):
+            raise NotFound("订阅页未找到该章节，无法完成核对")
+
+        target_tx: dict[str, Any] | None = None
+        if tx_id:
+            cand = self._find_sub_tx_by_id(str(tx_id).strip())
+            if cand and str(cand.get("book_id")) == bid and str(cand.get("chapter_id")) == cid:
+                target_tx = cand
+        if target_tx is None:
+            target_tx = self._find_unresolved_sub_tx(bid, cid)
+
+        now = time.time()
+        if q.get("already_subscribed"):
+            if target_tx and target_tx.get("status") in self._UNRESOLVED_SUB_STATES:
+                target_tx["status"] = "CONFIRMED"
+                target_tx["reconciled"] = True
+                target_tx["charged_coins"] = int(target_tx.get("expected_price") or 0)
+                target_tx["reason"] = "reconciled_subscribed"
+                target_tx["message"] = "核对完成：该章节已订阅"
+                target_tx["updated_at"] = now
+                self._save_subscribe_ledger()
+            self._mark_chapter_subscribed_in_cache(bid, cid)
+            return {
+                "ok": True,
+                "status": "confirmed",
+                "subscribed": True,
+                "book_id": bid,
+                "chapter_id": cid,
+                "chapter_title": q.get("chapter_title") or "",
+                "tx_id": target_tx.get("tx_id") if target_tx else None,
+                "message": "核对完成：该章节已订阅，可直接阅读",
+                "subscribe": self.subscribe_status(),
+            }
+
+        if target_tx and target_tx.get("status") in self._UNRESOLVED_SUB_STATES:
+            target_tx["status"] = "FAILED"
+            target_tx["reconciled"] = True
+            target_tx["reason"] = "reconciled_unsubscribed"
+            target_tx["message"] = "核对完成：该章节仍未订阅，可重新获取报价"
+            target_tx["updated_at"] = now
+            self._save_subscribe_ledger()
+        return {
+            "ok": True,
+            "status": "unsubscribed",
+            "subscribed": False,
+            "book_id": bid,
+            "chapter_id": cid,
+            "chapter_title": q.get("chapter_title") or "",
+            "price": q.get("price"),
+            "currency": q.get("currency") or "起点币",
+            "tx_id": target_tx.get("tx_id") if target_tx else None,
+            "message": "核对完成：该章节仍未订阅，未检测到已购记录，可重新获取报价",
+            "subscribe": self.subscribe_status(),
+        }
+
+    def subscribe_history(self, limit: int = 20) -> dict[str, Any]:
+        n = max(1, min(200, int(limit or 20)))
+        return {
+            "subscribe": self.subscribe_status(),
+            "items": list(reversed(self._subscribe_ledger[-n:])),
         }
 
     @staticmethod

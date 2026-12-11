@@ -37,6 +37,14 @@ local ERR_TEXT = {
     busy = "桥接服务忙，请稍后再试",
     bad_request = "请求参数错误",
     captcha = "请在 Mac 浏览器里手动完成验证",
+    forbidden = "操作被服务端拒绝",
+    conflict = "请求状态冲突",
+    subscribe_disabled = "中转端未启用 VIP 订阅（需设置 QD_ENABLE_SUBSCRIBE=1 与 QD_TOKEN）",
+    subscribe_token_required = "启用 VIP 订阅前必须在中转端配置 QD_TOKEN",
+    reconcile_required = "本章存在待核对的订阅记录，请先核对订阅状态",
+    quote_expired = "报价已失效或已使用，请重新获取报价",
+    cap_exceeded = "超出订阅金额上限",
+    idempotency_conflict = "重复请求标识冲突",
 }
 
 local Api = {}
@@ -100,7 +108,7 @@ local function doRequest(server, tok, method, path, body, timeout_s)
     if code >= 400 then
         local ec = data.error
         local msg = data.message or (ec and ERR_TEXT[ec]) or ec or ("HTTP " .. code)
-        return nil, msg, ec
+        return nil, msg, ec, data
     end
     return data
 end
@@ -142,6 +150,24 @@ end
 function Api.addToShelf(book_id)
     return doRequest(Config:getServer(), Config:getToken(), "POST",
         "/books/" .. tostring(book_id) .. "/shelf", "{}", 30)
+end
+function Api.subscribeQuote(book_id, cid)
+    return doRequest(Config:getServer(), Config:getToken(), "POST",
+        "/books/" .. tostring(book_id) .. "/chapters/" .. tostring(cid) .. "/subscribe/quote", "{}", 60)
+end
+function Api.subscribeConfirm(book_id, cid, quote_token, idempotency_key)
+    local body = JSON.encode({
+        quote_token = tostring(quote_token or ""),
+        idempotency_key = tostring(idempotency_key or ""),
+    })
+    return doRequest(Config:getServer(), Config:getToken(), "POST",
+        "/books/" .. tostring(book_id) .. "/chapters/" .. tostring(cid) .. "/subscribe/confirm", body, 70)
+end
+function Api.subscribeReconcile(book_id, cid, tx_id)
+    local tbl = {}
+    if tx_id and tostring(tx_id) ~= "" then tbl.tx_id = tostring(tx_id) end
+    return doRequest(Config:getServer(), Config:getToken(), "POST",
+        "/books/" .. tostring(book_id) .. "/chapters/" .. tostring(cid) .. "/subscribe/reconcile", JSON.encode(tbl), 60)
 end
 function Api.toc(book_id, refresh)
     return doRequest(Config:getServer(), Config:getToken(), "GET",
@@ -277,27 +303,34 @@ end
 
 -- Non-blocking request with cancellable loading dialog.
 -- `work_fn` runs in a subprocess and should return `(data, err, code)`.
-function Api.async(work_fn, loading_text, on_done)
+function Api.async(work_fn, loading_text, on_done, opts)
+    opts = opts or {}
+    local cancellable = opts.cancellable ~= false
     if active_handle then
         UIManager:show(InfoMessage:new{ text = _("已有请求进行中，请稍候"), timeout = 2 })
+        if type(opts.on_cancel) == "function" then opts.on_cancel() end
         return
     end
     local cancelled = false
     local handle
     local dialog
+    local base_text = loading_text or _("正在通过 Mac 浏览器取数据，请稍候…")
     dialog = InfoMessage:new{
-        text = (loading_text or _("正在通过 Mac 浏览器取数据，请稍候…")) .. "\n" .. _("（轻触屏幕可取消）"),
+        text = cancellable and (base_text .. "\n" .. _("（轻触屏幕可取消）")) or base_text,
+        dismissable = cancellable,
         dismiss_callback = function()
+            if not cancellable then return end
             if handle and not cancelled then
                 cancelled = true
                 handle.cancel()
                 active_handle = nil
+                if type(opts.on_cancel) == "function" then opts.on_cancel() end
             end
         end,
     }
     UIManager:show(dialog)
 
-    handle = Async.run(work_fn, function(ok, data, err, code)
+    handle = Async.run(work_fn, function(ok, data, err, code, payload)
         active_handle = nil
         if cancelled then return end
         dialog.dismiss_callback = nil
@@ -305,9 +338,9 @@ function Api.async(work_fn, loading_text, on_done)
         if not ok then
             on_done(nil, err or "请求失败")
         else
-            on_done(data, err, code)
+            on_done(data, err, code, payload)
         end
-    end)
+    end, opts.timeout_s and { timeout_s = opts.timeout_s } or nil)
     active_handle = handle
 end
 

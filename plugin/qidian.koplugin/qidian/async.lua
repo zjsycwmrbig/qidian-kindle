@@ -71,24 +71,24 @@ function Async.run(work_fn, on_done, opts)
     if not available() then
         UIManager:scheduleIn(0.05, function()
             if cancelled then return end
-            local ok, a, b, c = pcall(work_fn)
+            local ok, a, b, c, d = pcall(work_fn)
             if cancelled then return end
-            if not ok then on_done(false, nil, tostring(a)) else on_done(true, a, b, c) end
+            if not ok then on_done(false, nil, tostring(a)) else on_done(true, a, b, c, d) end
         end)
         return { cancel = function() cancelled = true end }
     end
 
     local pid, read_fd = ffiutil.runInSubProcess(function(_pid, write_fd)
-        local ok, a, b, c = pcall(work_fn)
-        local payload = ok and { ok = true, a = a, b = b, c = c }
+        local ok, a, b, c, d = pcall(work_fn)
+        local payload = ok and { ok = true, a = a, b = b, c = c, d = d }
             or { ok = false, err = tostring(a) }
         ffiutil.writeToFD(write_fd, "return " .. serialize(payload), true)
     end, true)
 
     if not pid then
         logger.warn("qidian.async: fork failed, falling back to sync")
-        local ok, a, b, c = pcall(work_fn)
-        if not ok then on_done(false, nil, tostring(a)) else on_done(true, a, b, c) end
+        local ok, a, b, c, d = pcall(work_fn)
+        if not ok then on_done(false, nil, tostring(a)) else on_done(true, a, b, c, d) end
         return { cancel = function() end }
     end
 
@@ -140,7 +140,7 @@ function Async.run(work_fn, on_done, opts)
             return
         end
         if res.ok then
-            on_done(true, res.a, res.b, res.c)
+            on_done(true, res.a, res.b, res.c, res.d)
         else
             on_done(false, nil, res.err or "未知错误")
         end
