@@ -1391,6 +1391,9 @@ local function buildDetailBody(home, sw, bh)
         height = remain_h,
         height_overflow_show_ellipsis = true,
     }
+    -- top_col was measured before the synopsis block was appended. Reset the
+    -- cached offsets so every child receives a layout entry before painting.
+    top_col:resetLayout()
 
     return TopContainer:new{
         dimen = Geom:new{ w = sw, h = bh },
