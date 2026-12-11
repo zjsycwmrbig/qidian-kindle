@@ -115,8 +115,33 @@ function Api.health() return doRequest(Config:getServer(), Config:getToken(), "G
 function Api.healthPing(server, tok)
     return doRequest(server or Config:getServer(), tok or Config:getToken(), "GET", "/health?ping=1", nil, 6)
 end
+local function urlEncode(str)
+    return (tostring(str or ""):gsub("([^%w%-_%.~])", function(c)
+        return string.format("%%%02X", string.byte(c))
+    end))
+end
+
 function Api.shelf(refresh)
     return doRequest(Config:getServer(), Config:getToken(), "GET", withRefresh("/shelf", refresh))
+end
+function Api.storeChannels()
+    return doRequest(Config:getServer(), Config:getToken(), "GET", "/store/channels", nil, 10)
+end
+function Api.store(channel, page, query, refresh)
+    local path = string.format("/store?channel=%s&page=%d",
+        urlEncode(channel or "hotsales"), math.max(1, tonumber(page) or 1))
+    if type(query) == "string" and query ~= "" then
+        path = path .. "&q=" .. urlEncode(query)
+    end
+    return doRequest(Config:getServer(), Config:getToken(), "GET", withRefresh(path, refresh))
+end
+function Api.bookDetail(book_id, refresh)
+    return doRequest(Config:getServer(), Config:getToken(), "GET",
+        withRefresh("/books/" .. tostring(book_id) .. "/detail", refresh))
+end
+function Api.addToShelf(book_id)
+    return doRequest(Config:getServer(), Config:getToken(), "POST",
+        "/books/" .. tostring(book_id) .. "/shelf", "{}", 30)
 end
 function Api.toc(book_id, refresh)
     return doRequest(Config:getServer(), Config:getToken(), "GET",

@@ -22,12 +22,13 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import parse_qsl, quote, urlparse
 
 from . import decoder as glyph_decoder
 from . import fonts as font_compositor
 from . import parsers
 from .config import Settings, VALID_DECODE_MODES, normalize_decode_mode
-from .errors import AgentOffline, BadRequest, Locked, NotFound, Upstream
+from .errors import AgentOffline, BadRequest, Locked, NotFound, NotLoggedIn, Upstream
 
 log = logging.getLogger("qidian.relay")
 
@@ -73,6 +74,7 @@ class Relay:
         self._scanned_cm_chapters: set[tuple[str, str]] = set()
         self._cached_rp_keys: set[tuple[str, str, str]] = set()
         self._scanned_rp_chapters: set[tuple[str, str]] = set()
+        self._cover_urls: dict[str, str] = {}
         self._replay_leader: tuple[str, float] | None = None  # (worker_id, expire_ts)
         self.decode_mode: str = normalize_decode_mode(settings.decode_mode, "auto")
         self.glyph_store = glyph_decoder.GlyphStore(settings.cache_dir)
@@ -212,6 +214,15 @@ class Relay:
                 pass
         return value
 
+    def _invalidate_cache(self, key: tuple) -> None:
+        self._cache.pop(key, None)
+        p = self._cache_path(key)
+        if p and p.is_file():
+            try:
+                p.unlink()
+            except Exception:  # noqa: BLE001
+                pass
+
     # ------------------------------------------------------------ batch persistence
     def _batch_file(self) -> Path | None:
         return (self.s.cache_dir / "batch_tasks.json") if self.s.cache_dir else None
@@ -335,6 +346,16 @@ class Relay:
         u = re.sub(r"^https?://", "", u.strip())
         u = u.split("?", 1)[0].split("#", 1)[0].rstrip("/")
         return u
+
+    @classmethod
+    def _url_matches(cls, cur_url: str | None, target_url: str | None) -> bool:
+        if cls._norm_url(cur_url) != cls._norm_url(target_url):
+            return False
+        t_q = dict(parse_qsl(urlparse(target_url or "").query, keep_blank_values=True))
+        if not t_q:
+            return True
+        c_q = dict(parse_qsl(urlparse(cur_url or "").query, keep_blank_values=True))
+        return all(c_q.get(k) == v for k, v in t_q.items())
 
     def _try_reserve_nav(self) -> tuple[bool, float]:
         now = time.time()
@@ -557,7 +578,7 @@ class Relay:
                 j.worker_id = worker_id
                 j.last_worker_activity = now
                 res: dict[str, Any] = {"idle": False, "job_id": j.id, "step": j.current, "state": j.state}
-                if cur_url and self._norm_url(cur_url) != self._norm_url(j.current.get("url")):
+                if cur_url and not self._url_matches(cur_url, j.current.get("url")):
                     nav_ok, nav_wait = self._try_reserve_nav()
                     res["nav_ok"] = nav_ok
                     res["nav_wait"] = nav_wait
@@ -1246,6 +1267,204 @@ class Relay:
         if page_no == 1:
             self._cached_rp_keys.add((str(book_id), str(chapter_id), str(root_id)))
         return self._store(key, parsed)
+
+
+    # ------------------------------------------------------------ bookstore & bookshelf add
+    @staticmethod
+    def store_channels() -> list[dict[str, str]]:
+        return [{"id": c["id"], "label": c["label"], "title": c["title"]} for c in parsers.STORE_CHANNELS]
+
+    def _remember_cover(self, book_id: str, cover_url: str | None) -> None:
+        norm = parsers.normalize_cover_url(cover_url)
+        if norm and norm != parsers.default_cover_url(book_id):
+            self._cover_urls[str(book_id)] = norm
+            if len(self._cover_urls) > 2000:
+                self._cover_urls.pop(next(iter(self._cover_urls)), None)
+
+    def cover_url_candidates(self, book_id: str) -> list[str]:
+        bid = str(book_id)
+        candidates: list[str] = []
+        remembered = self._cover_urls.get(bid)
+        if remembered:
+            candidates.append(remembered)
+        for size in ("180", "300", "150"):
+            u = f"https://bookcover.yuewen.com/qdbimg/349573/{bid}/{size}"
+            if u not in candidates:
+                candidates.append(u)
+        return candidates
+
+    def _cached_shelf_ids(self) -> set[str]:
+        shelf = self._cached(("shelf",), 86400 * 30, False)
+        if not isinstance(shelf, list):
+            return set()
+        return {str(b["book_id"]) for b in shelf if isinstance(b, dict) and b.get("book_id")}
+
+    def _annotate_in_shelf(self, data: dict[str, Any]) -> dict[str, Any]:
+        shelf_ids = self._cached_shelf_ids()
+        if not shelf_ids or not isinstance(data.get("books"), list):
+            return data
+        books = []
+        changed = False
+        for b in data["books"]:
+            if isinstance(b, dict) and str(b.get("book_id")) in shelf_ids and not b.get("in_shelf"):
+                books.append({**b, "in_shelf": True})
+                changed = True
+            else:
+                books.append(b)
+        return {**data, "books": books} if changed else data
+
+    def _mark_book_in_shelf_caches(self, book_id: str) -> None:
+        bid = str(book_id)
+        det = self._cached(("detail", bid), 86400, False)
+        if isinstance(det, dict) and not det.get("in_shelf"):
+            self._store(("detail", bid), {**det, "in_shelf": True})
+        for key in list(self._cache.keys()):
+            if not key or key[0] not in ("store", "search"):
+                continue
+            ts, val = self._cache[key]
+            if not isinstance(val, dict) or not isinstance(val.get("books"), list):
+                continue
+            changed = False
+            new_books = []
+            for b in val["books"]:
+                if isinstance(b, dict) and str(b.get("book_id")) == bid and not b.get("in_shelf"):
+                    new_books.append({**b, "in_shelf": True})
+                    changed = True
+                else:
+                    new_books.append(b)
+            if changed:
+                updated = {**val, "books": new_books}
+                self._cache[key] = (ts, updated)
+                p = self._cache_path(key)
+                if p:
+                    try:
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        p.write_text(json.dumps({"ts": ts, "val": updated}, ensure_ascii=False), encoding="utf-8")
+                    except Exception:  # noqa: BLE001
+                        pass
+
+    async def store(
+        self,
+        channel: str = "hotsales",
+        page: int = 1,
+        query: str = "",
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        if page < 1 or page > 20:
+            raise BadRequest("page must be between 1 and 20")
+        kw = re.sub(r"\s+", " ", str(query or "")).strip()
+        if len(kw) > 60:
+            raise BadRequest("search query too long")
+        if kw:
+            ch_id = "search"
+            ch_title = f"搜索：{kw}"
+            encoded = quote(kw, safe="")
+            url = f"https://www.qidian.com/so/{encoded}.html" + (f"?page={page}" if page > 1 else "")
+            key_hash = hashlib.sha256(kw.lower().encode("utf-8")).hexdigest()[:16]
+            cache_key: tuple = ("search", key_hash, page)
+            ttl = 600.0
+            is_rank = False
+        else:
+            ch_id = (channel or "hotsales").strip().lower()
+            meta = parsers.STORE_CHANNEL_MAP.get(ch_id)
+            if not meta:
+                raise BadRequest(f"invalid store channel: {ch_id}")
+            ch_title = meta["title"]
+            base_path = meta["path"]
+            if ch_id == "home":
+                page = 1
+                url = "https://www.qidian.com/"
+            else:
+                url = f"https://www.qidian.com{base_path}" + (f"page{page}/" if page > 1 else "")
+            cache_key = ("store", ch_id, page)
+            ttl = 1800.0
+            is_rank = ch_id in ("hotsales", "yuepiao", "readindex", "recom")
+
+        if (hit := self._cached(cache_key, ttl, refresh)) is not None:
+            return self._annotate_in_shelf(hit)
+
+        step = {"kind": "store", "url": url, "channel": ch_id, "page": page, "query": kw}
+        res = await self.run("store", step, lambda r: None)
+        p = res[0]
+        parsed = parsers.parse_store_page(p.get("html") or "", channel=ch_id, page=page)
+        dom_books = p.get("extracted") if isinstance(p.get("extracted"), list) else []
+        books = parsers.merge_store_books(parsed["books"], dom_books, is_rank=is_rank, page=page, limit=60)
+        for b in books:
+            self._remember_cover(b["book_id"], b.get("cover_url"))
+        total_pages = max(int(parsed.get("total_pages") or page), int(p.get("total_pages") or page))
+        has_more = bool(parsed.get("has_more") or p.get("has_more") or total_pages > page)
+        if ch_id == "home":
+            total_pages, has_more = 1, False
+        result = {
+            "channel": ch_id,
+            "title": ch_title,
+            "query": kw,
+            "page": page,
+            "total_pages": total_pages,
+            "has_more": has_more,
+            "books": books,
+            "updated_at": int(time.time()),
+        }
+        self._store(cache_key, result)
+        return self._annotate_in_shelf(result)
+
+    async def book_detail(self, book_id: str, refresh: bool = False) -> dict[str, Any]:
+        self._check_id(book_id)
+        bid = str(book_id)
+        if (hit := self._cached(("detail", bid), 1800, refresh)) is not None:
+            if bid in self._cached_shelf_ids() and not hit.get("in_shelf"):
+                return {**hit, "in_shelf": True}
+            return hit
+        step = {"kind": "book_detail", "url": f"https://www.qidian.com/book/{bid}/", "book_id": bid}
+        res = await self.run("book_detail", step, lambda r: None)
+        p = res[0]
+        doc_html = p.get("html") or ""
+        parsed = parsers.parse_book_detail(doc_html, bid)
+        detail = parsers.merge_book_detail(parsed, p.get("detail"))
+        if not detail.get("title"):
+            raise NotFound("未解析到书籍详情")
+        if doc_html.strip():
+            try:
+                toc = parsers.parse_toc(doc_html)
+                if toc.get("volumes"):
+                    if not self.s.check_subscribe:
+                        for v in toc["volumes"]:
+                            for ch in v["chapters"]:
+                                ch["subscribed"] = True
+                    toc["book_id"] = bid
+                    self._store(("toc", bid), toc)
+                    detail["volume_count"] = len(toc["volumes"])
+                    detail["chapter_count"] = sum(len(v["chapters"]) for v in toc["volumes"])
+                    if not detail.get("first_chapter_id") and toc["volumes"][0]["chapters"]:
+                        detail["first_chapter_id"] = toc["volumes"][0]["chapters"][0]["chapter_id"]
+            except Exception:  # noqa: BLE001
+                pass
+        if bid in self._cached_shelf_ids():
+            detail["in_shelf"] = True
+        self._remember_cover(bid, detail.get("cover_url"))
+        detail["updated_at"] = int(time.time())
+        return self._store(("detail", bid), detail)
+
+    async def add_to_shelf(self, book_id: str) -> dict[str, Any]:
+        self._check_id(book_id)
+        bid = str(book_id)
+        step = {"kind": "add_to_shelf", "url": f"https://www.qidian.com/book/{bid}/", "book_id": bid}
+        res = await self.run("add_to_shelf", step, lambda r: None)
+        p = res[0]
+        if p.get("not_logged_in"):
+            raise NotLoggedIn("起点未登录，请在浏览器中登录后再加入书架")
+        if p.get("ok") is False:
+            raise Upstream(str(p.get("message") or "加入书架失败"))
+        already = bool(p.get("already_in_shelf"))
+        self._invalidate_cache(("shelf",))
+        self._mark_book_in_shelf_caches(bid)
+        return {
+            "ok": True,
+            "book_id": bid,
+            "in_shelf": True,
+            "already_in_shelf": already,
+            "message": str(p.get("message") or ("本书已在书架中" if already else "已加入书架")),
+        }
 
     @staticmethod
     def _check_id(*ids: str) -> None:

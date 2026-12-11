@@ -29,6 +29,7 @@ local CacheQueue = require("qidian.cache_queue")
 local Config = require("qidian.config")
 local Drawer = require("qidian.drawer")
 local Heartbeat = require("qidian.heartbeat")
+local StorePanel = require("qidian.store_panel")
 local UIKit = require("qidian.ui_kit")
 local _ = require("gettext")
 
@@ -36,6 +37,7 @@ local Screen = Device.screen
 
 local TABS = {
     { id = "shelf", label = "书架", icon = "book.opened" },
+    { id = "store", label = "书城", icon = "appbar.search" },
     { id = "cache", label = "缓存", icon = "appbar.filebrowser" },
     { id = "settings", label = "设置", icon = "appbar.settings" },
 }
@@ -154,6 +156,17 @@ local Home = InputContainer:extend{
     selected_tab = "shelf",
     settings_route = "index",
     shelf_page = 1,
+    store_channel = nil,
+    store_query = nil,
+    store_remote_page = 1,
+    store_local_page = 1,
+    store_data = nil,
+    store_cache_key = nil,
+    store_error = nil,
+    store_book = nil,
+    store_detail = nil,
+    store_detail_page = 1,
+    toc_from_store = false,
     toc_book = nil,
     toc_data = nil,
     toc_vol = nil,       -- nil = volume list (if >1 vol), table = chapter list
@@ -183,6 +196,8 @@ function Home:init()
     local main_h = Screen:getHeight() - UIKit.tabBarHeight()
     local toc_bh = main_h - UIKit.headerHeight() - UIKit.pagerHeight()
     self._toc_per_page = math.max(1, math.floor((toc_bh - UIKit.scale(4)) / UIKit.scale(50)))
+
+    self.store_channel = Config:getStoreChannel()
 
     -- Load local shelf cache immediately (zero wait).
     local cached = Cache.getShelf()
@@ -255,6 +270,40 @@ function Home:onBackKey()
     return true
 end
 
+function Home:isOnShelf(book_id)
+    if not book_id or type(self.shelf_books) ~= "table" then return false end
+    local target = tostring(book_id)
+    for _i, b in ipairs(self.shelf_books) do
+        if tostring(b.book_id) == target then return true end
+    end
+    return false
+end
+
+function Home:markBookInShelf(book)
+    if not book or not book.book_id then return end
+    if self:isOnShelf(book.book_id) then return end
+    local entry = {
+        book_id = tostring(book.book_id),
+        title = book.title or "",
+        author = book.author or "",
+        category = book.category or "",
+        status = book.status or "",
+        latest_chapter = book.latest_chapter or "",
+        latest_chapter_id = book.latest_chapter_id or "",
+        is_vip = book.is_vip == true,
+        cover_url = book.cover_url or "",
+    }
+    local list = { entry }
+    if type(self.shelf_books) == "table" then
+        for _i, b in ipairs(self.shelf_books) do
+            list[#list + 1] = b
+        end
+    end
+    self.shelf_books = list
+    self.shelf_updated = os.time()
+    Cache.saveShelf(list)
+end
+
 function Home:setTab(tab_id)
     self:closeDrawer()
     if self.selected_tab == tab_id then
@@ -262,7 +311,16 @@ function Home:setTab(tab_id)
             self.settings_route = "index"
             self:refresh()
         elseif tab_id == "shelf" and self.toc_book then
-            self.toc_book, self.toc_data, self.toc_vol = nil, nil, nil
+            self.toc_book, self.toc_data, self.toc_vol, self.toc_from_store = nil, nil, nil, false
+            self:refresh()
+        elseif tab_id == "store" and (self.toc_book or self.store_book) then
+            if self.toc_book then
+                self.toc_book, self.toc_data, self.toc_vol, self.toc_from_store = nil, nil, nil, false
+            else
+                self.store_book, self.store_detail = nil, nil
+                self.store_detail_page = 1
+                self._cover_key = nil
+            end
             self:refresh()
         elseif tab_id == "cache" and self.cache_book then
             self.cache_book = nil
@@ -271,7 +329,11 @@ function Home:setTab(tab_id)
         end
         return
     end
+    if self.toc_book and ((self.selected_tab == "store") ~= (tab_id == "store")) then
+        self.toc_book, self.toc_data, self.toc_vol, self.toc_from_store = nil, nil, nil, false
+    end
     self.selected_tab = tab_id
+    self._cover_key = nil
     if tab_id == "settings" then self.settings_route = "index" end
     if tab_id == "cache" then self.cache_book = nil; self.cache_page = 1 end
     self:refresh()
@@ -401,11 +463,14 @@ function Home:pageTitle()
         return self.toc_vol.name or (self.toc_book and self.toc_book.title) or "章节目录"
     elseif self.toc_book then
         return (self.toc_data and self.toc_data.title) or self.toc_book.title or "目录"
+    elseif self.selected_tab == "store" then
+        return StorePanel.pageTitle(self)
     end
     return "书架"
 end
 
 function Home:backAction()
+    local is_book_tab = (self.selected_tab == "shelf" or self.selected_tab == "store")
     if self.selected_tab == "settings" and self.settings_route ~= "index" then
         return function()
             self.settings_route = "index"
@@ -417,7 +482,7 @@ function Home:backAction()
             self.cache_page = 1
             self:refresh()
         end
-    elseif self.selected_tab == "shelf" and self.toc_vol then
+    elseif is_book_tab and self.toc_vol then
         return function()
             if self.toc_data and #(self.toc_data.volumes or {}) > 1 then
                 self.toc_vol = nil
@@ -426,18 +491,25 @@ function Home:backAction()
             elseif self.reader_book then
                 self:closeSelf()
             else
-                self.toc_book, self.toc_data, self.toc_vol = nil, nil, nil
+                self.toc_book, self.toc_data, self.toc_vol, self.toc_from_store = nil, nil, nil, false
                 self:refresh()
             end
         end
-    elseif self.selected_tab == "shelf" and self.toc_book then
+    elseif is_book_tab and self.toc_book then
         return function()
             if self.reader_book then
                 self:closeSelf()
             else
-                self.toc_book, self.toc_data, self.toc_vol = nil, nil, nil
+                self.toc_book, self.toc_data, self.toc_vol, self.toc_from_store = nil, nil, nil, false
                 self:refresh()
             end
+        end
+    elseif self.selected_tab == "store" and self.store_book then
+        return function()
+            self.store_book, self.store_detail = nil, nil
+            self.store_detail_page = 1
+            self._cover_key = nil
+            self:refresh()
         end
     end
     return nil
@@ -459,7 +531,7 @@ function Home:drawerActions()
                 end)
             end },
         }
-    elseif self.selected_tab == "shelf" and self.toc_book then
+    elseif (self.selected_tab == "shelf" or self.selected_tab == "store") and self.toc_book then
         local acts = {
             { label = "批量缓存章节…", icon = "appbar.filebrowser", callback = function()
                 CachePanel.openBatchDialog(self, self.toc_book, self.toc_data, self.toc_vol)
@@ -486,6 +558,8 @@ function Home:drawerActions()
             }
         end
         return acts
+    elseif self.selected_tab == "store" then
+        return StorePanel.drawerActions(self)
     elseif self.selected_tab == "cache" then
         local function confirm(txt, fn)
             UIManager:show(ConfirmBox:new{
@@ -1040,6 +1114,8 @@ function Home:refresh()
         body = self:buildCache(screen.w, body_h)
     elseif self.toc_book then
         body = self:buildToc(screen.w, body_h)
+    elseif self.selected_tab == "store" then
+        body = StorePanel.build(self, screen.w, body_h)
     else
         body = self:buildShelf(screen.w, body_h)
     end

@@ -52,6 +52,48 @@ function Cache.saveShelf(books)
     })
 end
 
+-- ---- store & book details
+local function sanitizeKey(key)
+    return (tostring(key or "default"):gsub("[^%w%-_%.]", "_"))
+end
+
+local function storePath(key)
+    return ensureDir(Cache.root() .. "/store") .. "/" .. sanitizeKey(key) .. ".lua"
+end
+
+function Cache.getStore(key)
+    return readLua(storePath(key))
+end
+
+function Cache.saveStore(key, data)
+    if type(data) ~= "table" then return false end
+    local copy = {}
+    for k, v in pairs(data) do copy[k] = v end
+    copy.updated_at = os.time()
+    return writeLua(storePath(key), copy)
+end
+
+local function detailPath(book_id)
+    return ensureDir(Cache.root() .. "/details") .. "/" .. tostring(book_id) .. ".lua"
+end
+
+function Cache.getBookDetail(book_id)
+    return readLua(detailPath(book_id))
+end
+
+function Cache.saveBookDetail(book_id, detail)
+    if type(detail) ~= "table" then return false end
+    local copy = {}
+    for k, v in pairs(detail) do copy[k] = v end
+    copy.updated_at = os.time()
+    return writeLua(detailPath(book_id), copy)
+end
+
+function Cache.clearStore()
+    removeDir(Cache.root() .. "/store")
+    removeDir(Cache.root() .. "/details")
+end
+
 -- ---- toc
 local function tocPath(book_id)
     return ensureDir(Cache.root() .. "/toc") .. "/" .. tostring(book_id) .. ".lua"
@@ -563,6 +605,7 @@ end
 function Cache.clearLists()
     os.remove(Cache.root() .. "/shelf.lua")
     removeDir(Cache.root() .. "/toc")
+    Cache.clearStore()
 end
 
 function Cache.clearBook(book_id)

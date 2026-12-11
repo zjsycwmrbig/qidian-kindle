@@ -164,6 +164,22 @@ def create_app(settings: Settings | None = None, relay: Relay | None = None) -> 
     async def shelf(refresh: bool = False):
         return {"books": await rl.shelf(refresh=refresh)}
 
+    @app.get("/store/channels")
+    async def store_channels():
+        return {"channels": rl.store_channels()}
+
+    @app.get("/store")
+    async def store(channel: str = "hotsales", page: int = 1, q: str = "", refresh: bool = False):
+        return await rl.store(channel=channel, page=page, query=q, refresh=refresh)
+
+    @app.get("/books/{book_id}/detail")
+    async def book_detail(book_id: str, refresh: bool = False):
+        return await rl.book_detail(book_id, refresh=refresh)
+
+    @app.post("/books/{book_id}/shelf")
+    async def add_to_shelf(book_id: str):
+        return await rl.add_to_shelf(book_id)
+
     @app.get("/books/{book_id}/toc")
     async def toc(book_id: str, refresh: bool = False):
         return await rl.toc(book_id, refresh=refresh)
@@ -206,13 +222,20 @@ def create_app(settings: Settings | None = None, relay: Relay | None = None) -> 
         cpath = (settings.cache_dir / f"cover_{book_id}.jpg") if settings.cache_dir else None
         if cpath and cpath.is_file():
             return Response(content=cpath.read_bytes(), media_type="image/jpeg")
-        url = f"https://bookcover.yuewen.com/qdbimg/349573/{book_id}/180"
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = resp.read()
-        except Exception as e:  # noqa: BLE001
-            return JSONResponse({"error": "not_found", "message": str(e)}, status_code=404)
+        data = b""
+        last_err = "cover not found"
+        for url in rl.cover_url_candidates(book_id):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    chunk = resp.read()
+                if chunk and len(chunk) > 200:
+                    data = chunk
+                    break
+            except Exception as e:  # noqa: BLE001
+                last_err = str(e)
+        if not data:
+            return JSONResponse({"error": "not_found", "message": last_err}, status_code=404)
         if cpath and data:
             try:
                 cpath.parent.mkdir(parents=True, exist_ok=True)

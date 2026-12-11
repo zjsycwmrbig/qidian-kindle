@@ -5,6 +5,7 @@ import json
 import re
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlparse
 
 from lxml import html as lhtml
 
@@ -389,3 +390,566 @@ def parse_jsonp(text: str) -> dict[str, Any]:
     if not m:
         raise ValueError("not jsonp")
     return json.loads(m.group(1))
+
+
+# ------------------------------------------------------------ bookstore & detail
+STORE_CHANNELS: tuple[dict[str, str], ...] = (
+    {"id": "hotsales", "label": "畅销", "title": "畅销榜", "path": "/rank/hotsales/"},
+    {"id": "yuepiao", "label": "月票", "title": "月票榜", "path": "/rank/yuepiao/"},
+    {"id": "readindex", "label": "阅读", "title": "阅读指数榜", "path": "/rank/readindex/"},
+    {"id": "recom", "label": "推荐", "title": "推荐票榜", "path": "/rank/recom/"},
+    {"id": "finish", "label": "完本", "title": "完本精选", "path": "/finish/"},
+    {"id": "home", "label": "首页", "title": "首页推荐", "path": "/"},
+)
+STORE_CHANNEL_MAP: dict[str, dict[str, str]] = {c["id"]: c for c in STORE_CHANNELS}
+_ALLOWED_COVER_HOSTS = ("yuewen.com", "qpic.cn", "qidian.com")
+_PUA_RE = re.compile(r"[\uE000-\uF8FF\U000F0000-\U000FFFFD\U00100000-\U0010FFFD]")
+_BOOK_HREF_RE = re.compile(r"/book/(\d{4,20})(?:/|\?|#|$)")
+_CHAPTER_HREF_RE = re.compile(r"/chapter/\d+/(\d{4,20})(?:/|\?|#|$)")
+_WORDS_RE = re.compile(r"\d+(?:\.\d+)?\s*[万亿]?字")
+_STATUS_RE = re.compile(r"连载中?|完本|已完结|完结")
+_SKIP_ANCHOR_TITLES = frozenset({"书籍详情", "立即阅读", "免费试读", "加入书架", "已在书架", "查看详情", "点击阅读"})
+
+
+def default_cover_url(book_id: str) -> str:
+    return f"https://bookcover.yuewen.com/qdbimg/349573/{book_id}/180"
+
+
+def normalize_cover_url(raw: str | None) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s or s.lower().startswith(("data:", "javascript:", "blob:")):
+        return None
+    if re.search(r"(?:spacer|blank|placeholder|loading)\.(?:gif|png|jpe?g|webp)(?:$|\?)", s, re.I):
+        return None
+    if s.startswith("//"):
+        s = "https:" + s
+    try:
+        parsed = urlparse(s)
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    host = parsed.hostname.lower()
+    if not any(host == h or host.endswith("." + h) for h in _ALLOWED_COVER_HOSTS):
+        return None
+    return s
+
+
+def clean_public_text(raw: Any, max_len: int = 0) -> str:
+    if raw is None:
+        return ""
+    s = _PUA_RE.sub("", str(raw))
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:max_len] if max_len > 0 else s
+
+
+def _normalize_status(raw: Any) -> str:
+    s = clean_public_text(raw, 16)
+    m = _STATUS_RE.search(s)
+    if not m:
+        return ""
+    return "完本" if m.group(0).startswith(("完", "已完")) else "连载"
+
+
+def _extract_words(raw: Any) -> str:
+    s = clean_public_text(raw, 80)
+    m = _WORDS_RE.search(s)
+    return re.sub(r"\s+", "", m.group(0)) if m else ""
+
+
+def _pick_img_url(el) -> str | None:
+    if el is None:
+        return None
+    for attr in ("data-original", "data-src", "data-lazy", "src"):
+        url = normalize_cover_url(el.get(attr))
+        if url:
+            return url
+    return None
+
+
+def _parse_pagination(root, page: int) -> tuple[int, bool]:
+    p = max(1, int(page or 1))
+    total = p
+    has_more = False
+    pagers = root.xpath('//*[@id="page-container"] | //*[contains(@class,"pagination")] | //*[@data-pagemax or @data-totalpage]')
+    for pager in pagers:
+        for attr in ("data-pagemax", "data-totalpage"):
+            raw = (pager.get(attr) or "").strip()
+            if raw.isdigit() and int(raw) >= 1:
+                total = max(total, min(20, int(raw)))
+        for node in pager.xpath(".//a | .//button | .//span | .//li"):
+            txt = clean_public_text(_text(node), 16)
+            cls = (node.get("class") or "").lower()
+            disabled = ("disabled" in cls) or ("disable" in cls) or (node.get("disabled") is not None)
+            if txt.isdigit():
+                n = int(txt)
+                if 1 <= n <= 100:
+                    total = max(total, min(20, n))
+            elif any(tok in txt for tok in ("下一页", "下页", "›", "»")) and not disabled:
+                has_more = True
+        if pager.xpath('.//*[contains(@class,"lbf-pagination-next") and not(contains(@class,"disabled"))]'):
+            has_more = True
+    if total > p:
+        has_more = True
+    return total, has_more
+
+
+def normalize_store_book(item: dict[str, Any], default_rank: int | None = None) -> dict[str, Any] | None:
+    if not isinstance(item, dict):
+        return None
+    bid = str(item.get("book_id") or "").strip()
+    if not re.fullmatch(r"\d{4,20}", bid):
+        return None
+    title = clean_public_text(item.get("title"), 80)
+    if not title or title in _SKIP_ANCHOR_TITLES:
+        return None
+    raw_rank = item.get("rank")
+    rank: int | None = None
+    if isinstance(raw_rank, int) and not isinstance(raw_rank, bool) and raw_rank >= 1:
+        rank = raw_rank
+    elif isinstance(raw_rank, str) and raw_rank.strip().isdigit() and int(raw_rank.strip()) >= 1:
+        rank = int(raw_rank.strip())
+    elif default_rank is not None and default_rank >= 1:
+        rank = default_rank
+    latest_cid_raw = str(item.get("latest_chapter_id") or "").strip()
+    latest_cid = latest_cid_raw if re.fullmatch(r"\d{4,20}", latest_cid_raw) else None
+    latest_ch = re.sub(r"^最新更新\s*", "", clean_public_text(item.get("latest_chapter"), 80))
+    cover = normalize_cover_url(item.get("cover_url")) or default_cover_url(bid)
+    return {
+        "book_id": bid,
+        "title": title,
+        "author": re.sub(r"\s*著$", "", clean_public_text(item.get("author"), 40)),
+        "category": clean_public_text(item.get("category"), 24),
+        "sub_category": clean_public_text(item.get("sub_category"), 24),
+        "status": _normalize_status(item.get("status")),
+        "words": _extract_words(item.get("words")),
+        "intro": clean_public_text(item.get("intro"), 260),
+        "latest_chapter": latest_ch,
+        "latest_chapter_id": latest_cid,
+        "latest_update": clean_public_text(item.get("latest_update"), 32),
+        "cover_url": cover,
+        "rank": rank,
+        "is_vip": bool(item.get("is_vip")),
+        "in_shelf": bool(item.get("in_shelf")),
+    }
+
+
+def _merge_book_fields(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    default_cov = default_cover_url(out["book_id"])
+    for field in ("title", "author", "category", "sub_category", "status", "words", "latest_chapter", "latest_chapter_id", "latest_update"):
+        if not out.get(field) and extra.get(field):
+            out[field] = extra[field]
+    if len(str(extra.get("intro") or "")) > len(str(out.get("intro") or "")):
+        out["intro"] = extra["intro"]
+    if (not out.get("cover_url") or out.get("cover_url") == default_cov) and extra.get("cover_url"):
+        out["cover_url"] = extra["cover_url"]
+    if out.get("rank") is None and extra.get("rank") is not None:
+        out["rank"] = extra["rank"]
+    out["is_vip"] = bool(out.get("is_vip") or extra.get("is_vip"))
+    out["in_shelf"] = bool(out.get("in_shelf") or extra.get("in_shelf"))
+    return out
+
+
+def merge_store_books(
+    primary: list[dict[str, Any]],
+    secondary: list[dict[str, Any]],
+    *,
+    is_rank: bool = False,
+    page: int = 1,
+    limit: int = 60,
+) -> list[dict[str, Any]]:
+    base_rank = (max(1, int(page or 1)) - 1) * 20
+    ordered: list[dict[str, Any]] = []
+    index_by_id: dict[str, int] = {}
+    for source in (primary or [], secondary or []):
+        for raw in source:
+            default_r = (base_rank + len(ordered) + 1) if is_rank else None
+            rec = normalize_store_book(raw, default_rank=default_r)
+            if not rec:
+                continue
+            bid = rec["book_id"]
+            if bid in index_by_id:
+                idx = index_by_id[bid]
+                ordered[idx] = _merge_book_fields(ordered[idx], rec)
+            elif len(ordered) < limit:
+                index_by_id[bid] = len(ordered)
+                ordered.append(rec)
+    return ordered
+
+
+def parse_store_page(doc_html: str, channel: str = "hotsales", page: int = 1) -> dict[str, Any]:
+    """Parse Qidian ranking, finish, home, or search result HTML into normalized bookstore cards."""
+    p = max(1, int(page or 1))
+    ch = (channel or "hotsales").strip().lower()
+    if not doc_html or not doc_html.strip():
+        return {"books": [], "page": p, "total_pages": 1 if ch == "home" else p, "has_more": False}
+    try:
+        root = lhtml.fromstring(doc_html)
+    except Exception:  # noqa: BLE001
+        return {"books": [], "page": p, "total_pages": 1 if ch == "home" else p, "has_more": False}
+
+    is_rank = ch in ("hotsales", "yuepiao", "readindex", "recom")
+    card_xpaths = (
+        '//*[contains(@class,"rank-view-list")]//*[contains(@class,"book-img-text")]/ul/li',
+        '//*[@id="result-list"]//*[contains(@class,"book-img-text")]/ul/li',
+        '//*[contains(@class,"book-img-text")]/ul/li',
+        '//*[contains(@class,"all-img-list")]/li',
+        '//li[@data-rid]',
+        '//*[contains(@class,"res-book-item")]',
+        '//*[contains(@class,"book-list-item")]',
+        '//*[contains(@class,"rank-list")]//*[contains(@class,"book-list")]//li',
+    )
+    raw_items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def parse_card(el) -> dict[str, Any] | None:
+        bid = None
+        title = ""
+        for lxp in (
+            './/h2//a[contains(@href,"/book/")]',
+            './/h3//a[contains(@href,"/book/")]',
+            './/h4//a[contains(@href,"/book/")]',
+            './/*[contains(@class,"book-mid-info")]//a[contains(@href,"/book/")]',
+            './/a[contains(@href,"/book/")]',
+        ):
+            for a in el.xpath(lxp):
+                m = _BOOK_HREF_RE.search(a.get("href") or "")
+                if not m:
+                    continue
+                cand = clean_public_text(a.get("title") or _text(a), 80)
+                if cand and cand not in _SKIP_ANCHOR_TITLES:
+                    bid = m.group(1)
+                    title = cand
+                    break
+            if bid:
+                break
+        if not bid or bid in seen:
+            return None
+
+        author = ""
+        for axp in (
+            './/a[contains(@class,"name")]',
+            './/*[contains(@class,"author")]//a[contains(@href,"author")]',
+            './/*[contains(@class,"author")]//a',
+        ):
+            ah = el.xpath(axp)
+            if ah:
+                author = clean_public_text(_text(ah[0]), 40)
+                if author:
+                    break
+        cat_hits = el.xpath('.//*[contains(@class,"author")]//a[contains(@href,"chanId") or contains(@href,"all") or contains(@class,"go-sub-type")] | .//*[contains(@class,"book-mid-info")]//*[contains(@class,"author")]//a')
+        cats: list[str] = []
+        for a in cat_hits:
+            ct = clean_public_text(_text(a), 24)
+            if ct and ct != author and ct not in cats and ct not in ("连载", "连载中", "完本", "完结", "签约", "VIP"):
+                cats.append(ct)
+        meta_nodes = el.xpath('.//*[contains(@class,"author")] | .//*[contains(@class,"book-meta")] | .//*[contains(@class,"state")] | .//*[contains(@class,"tag")]')
+        meta_text = " ".join(_text(n) for n in meta_nodes)
+        el_txt = _text(el)
+        words_nodes = el.xpath('.//*[contains(@class,"total")] | .//*[contains(@class,"book-right-info")] | .//*[contains(@class,"author")]')
+        words_text = " ".join(_text(n) for n in words_nodes) or el_txt
+        intro_hits = el.xpath('.//p[contains(@class,"intro")] | .//*[contains(@class,"book-intro")] | .//*[contains(@class,"intro")]')
+        latest_hits = el.xpath('.//*[contains(@class,"update")]//a[contains(@href,"/chapter/")] | .//*[contains(@class,"update")]//a')
+        latest_cid = None
+        latest_chapter = ""
+        if latest_hits:
+            latest_chapter = clean_public_text(_text(latest_hits[0]), 80)
+            cm = _CHAPTER_HREF_RE.search(latest_hits[0].get("href") or "")
+            if cm:
+                latest_cid = cm.group(1)
+        upd_hits = el.xpath('.//*[contains(@class,"update")]//span | .//*[contains(@class,"update")]//em')
+        latest_update = clean_public_text(_text(upd_hits[0]), 32) if upd_hits else ""
+        img_hits = el.xpath('.//*[contains(@class,"book-img-box")]//img | .//img[contains(@src,"bookcover") or contains(@data-original,"bookcover")] | .//img')
+        cover_url = None
+        for img in img_hits:
+            cover_url = _pick_img_url(img)
+            if cover_url:
+                break
+        rank = None
+        if is_rank:
+            rank_hits = el.xpath('.//*[contains(@class,"rank-tag")] | .//*[contains(@class,"num-box")]//span | .//*[contains(@class,"rank-num")]')
+            if rank_hits:
+                rt = clean_public_text(_text(rank_hits[0]), 8)
+                if rt.isdigit():
+                    rank = int(rt)
+            if rank is None and (el.get("data-rid") or "").isdigit():
+                rank = (p - 1) * 20 + int(el.get("data-rid"))
+        is_vip = (
+            bool(el.xpath('.//*[contains(@class,"vip")]'))
+            or ("VIP" in meta_text.upper())
+            or bool(re.search(r"(?:^|[^A-Za-z])VIP(?:[^A-Za-z]|$)|VIP作品", el_txt, re.I))
+        )
+        in_shelf = ("已在书架" in el_txt) or ("已加入书架" in el_txt)
+        seen.add(bid)
+        return {
+            "book_id": bid,
+            "title": title,
+            "author": author,
+            "category": cats[0] if len(cats) > 0 else "",
+            "sub_category": cats[1] if len(cats) > 1 else "",
+            "status": _normalize_status(meta_text),
+            "words": _extract_words(words_text),
+            "intro": clean_public_text(_text(intro_hits[0]), 260) if intro_hits else "",
+            "latest_chapter": latest_chapter,
+            "latest_chapter_id": latest_cid,
+            "latest_update": latest_update,
+            "cover_url": cover_url,
+            "rank": rank,
+            "is_vip": is_vip,
+            "in_shelf": in_shelf,
+        }
+
+    for xp in card_xpaths:
+        for node in root.xpath(xp):
+            rec = parse_card(node)
+            if rec:
+                raw_items.append(rec)
+            if len(raw_items) >= 60:
+                break
+        if len(raw_items) >= 3 and ch != "home":
+            break
+
+    if len(raw_items) < 3:
+        for a in root.xpath('//a[contains(@href,"/book/")]'):
+            m = _BOOK_HREF_RE.search(a.get("href") or "")
+            if not m:
+                continue
+            bid = m.group(1)
+            if bid in seen:
+                continue
+            title = clean_public_text(a.get("title") or _text(a), 80)
+            if len(title) < 2 or title in _SKIP_ANCHOR_TITLES:
+                continue
+            cover_url = None
+            for img in a.xpath(".//img"):
+                cover_url = _pick_img_url(img)
+                if cover_url:
+                    break
+            if not cover_url:
+                parent = a.getparent()
+                if parent is not None:
+                    for img in parent.xpath(".//img"):
+                        cover_url = _pick_img_url(img)
+                        if cover_url:
+                            break
+            seen.add(bid)
+            raw_items.append({"book_id": bid, "title": title, "cover_url": cover_url})
+            if len(raw_items) >= 60:
+                break
+
+    books = merge_store_books(raw_items, [], is_rank=is_rank, page=p, limit=60)
+    total_pages, has_more = _parse_pagination(root, p)
+    if ch == "home":
+        total_pages, has_more = 1, False
+    return {"books": books, "page": p, "total_pages": total_pages, "has_more": has_more}
+
+
+def parse_book_detail(doc_html: str, book_id: str) -> dict[str, Any]:
+    """Parse `/book/<id>/` SSR HTML into book detail metadata."""
+    bid = str(book_id)
+    empty = {
+        "book_id": bid,
+        "title": "",
+        "author": "",
+        "category": "",
+        "sub_category": "",
+        "status": "",
+        "words": "",
+        "intro": "",
+        "tags": [],
+        "latest_chapter": "",
+        "latest_chapter_id": None,
+        "latest_update": "",
+        "first_chapter_id": None,
+        "cover_url": default_cover_url(bid),
+        "is_vip": False,
+        "in_shelf": False,
+    }
+    if not doc_html or not doc_html.strip():
+        return empty
+    try:
+        root = lhtml.fromstring(doc_html)
+    except Exception:  # noqa: BLE001
+        return empty
+
+    title = ""
+    for xp in ('//*[@id="bookName"]//em', '//*[contains(@class,"book-info")]//h1//em', '//*[@id="bookName"]', '//*[contains(@class,"book-info")]//h1', '//*[contains(@class,"book-information")]//h1'):
+        hits = root.xpath(xp)
+        if hits:
+            title = clean_public_text(_text(hits[0]), 80)
+            if title:
+                break
+
+    author = ""
+    for xp in ('//*[contains(@class,"book-info")]//*[contains(@class,"writer")]', '//a[contains(@class,"writer")]', '//*[contains(@class,"author-info")]//a[contains(@href,"author")]'):
+        hits = root.xpath(xp)
+        if hits:
+            author = re.sub(r"\s*著$", "", clean_public_text(_text(hits[0]), 40))
+            if author:
+                break
+
+    raw_tags: list[str] = []
+    for node in root.xpath(
+        '//*[contains(@class,"book-info")]//*[contains(@class,"tag")]//a | '
+        '//*[contains(@class,"book-info")]//*[contains(@class,"tag")]//span | '
+        '//*[contains(@class,"book-attribute")]//a | '
+        '//*[contains(@class,"book-attribute")]//span | '
+        '//*[contains(@class,"intro-honor-label")]//a | '
+        '//*[contains(@class,"tag-wrap")]//a'
+    ):
+        t = clean_public_text(_text(node), 16)
+        if t and t not in raw_tags:
+            raw_tags.append(t)
+
+    status = ""
+    is_vip = False
+    cats: list[str] = []
+    tags: list[str] = []
+    for t in raw_tags:
+        st = _normalize_status(t)
+        if st:
+            status = status or st
+        elif "VIP" in t.upper():
+            is_vip = True
+        else:
+            if t not in ("签约", "免费", "新书") and len(cats) < 2:
+                cats.append(t)
+            if t not in ("签约",) and len(tags) < 8:
+                tags.append(t)
+    if not is_vip:
+        is_vip = bool(root.xpath('//*[contains(@class,"volume-header")]//span[contains(@class,"vip")]'))
+
+    words_scope = " ".join(_text(x) for x in root.xpath('//*[contains(@class,"book-info")]//p | //*[contains(@class,"count")]'))
+    words = _extract_words(words_scope)
+
+    intro = ""
+    for xp in ('//*[@id="book-intro-detail"]', '//*[contains(@class,"book-intro")]', '//*[contains(@class,"synopsis")]'):
+        hits = root.xpath(xp)
+        if hits:
+            raw_lines = [clean_public_text(x) for x in hits[0].itertext()]
+            joined = "\n".join(line for line in raw_lines if line)
+            if joined:
+                intro = joined[:1500]
+                break
+    if not intro:
+        meta_desc = root.xpath('//meta[@name="description"]/@content | //meta[@property="og:description"]/@content')
+        if meta_desc:
+            intro = clean_public_text(meta_desc[0], 600)
+
+    cover_url = None
+    for xp in ('//*[@id="bookImg"]//img', '//*[contains(@class,"book-img")]//img', '//*[contains(@class,"book-cover")]//img'):
+        hits = root.xpath(xp)
+        for img in hits:
+            cover_url = _pick_img_url(img)
+            if cover_url:
+                break
+        if cover_url:
+            break
+    if not cover_url:
+        og_img = root.xpath('//meta[@property="og:image"]/@content')
+        if og_img:
+            cover_url = normalize_cover_url(og_img[0])
+
+    first_chapter_id = None
+    for xp in ('//*[@id="readBtn"]', '//a[contains(@data-eid,"read")]', '//*[contains(@class,"catalog-volume")]//a[contains(@href,"/chapter/")]'):
+        hits = root.xpath(xp)
+        if hits:
+            cm = _CHAPTER_HREF_RE.search(hits[0].get("href") or "")
+            if cm:
+                first_chapter_id = cm.group(1)
+                break
+
+    latest_chapter = ""
+    latest_chapter_id = None
+    for xp in ('//*[contains(@class,"update")]//a[contains(@href,"/chapter/")]', '//a[contains(@class,"book-latest-chapter")]', '//li[contains(@class,"update")]//a'):
+        hits = root.xpath(xp)
+        if hits:
+            latest_chapter = re.sub(r"^最新更新\s*", "", clean_public_text(_text(hits[0]), 80))
+            cm = _CHAPTER_HREF_RE.search(hits[0].get("href") or "")
+            if cm:
+                latest_chapter_id = cm.group(1)
+            break
+
+    latest_update = ""
+    upd_hits = root.xpath('//*[contains(@class,"update")]//*[contains(@class,"time")] | //*[contains(@class,"latest-chapter")]//*[contains(@class,"time")]')
+    if upd_hits:
+        latest_update = clean_public_text(_text(upd_hits[0]), 32)
+
+    in_shelf = False
+    for btn in root.xpath('//*[@id="addBookBtn"] | //*[contains(@class,"add-book")] | //*[contains(@class,"in-shelf")] | //a[contains(@data-eid,"addBook")] | //button[contains(@data-eid,"addBook")]'):
+        btxt = clean_public_text(_text(btn), 32)
+        bcls = (btn.get("class") or "").lower()
+        if any(k in btxt for k in ("已在书架", "已加入书架", "移出书架")) or "in-shelf" in bcls.split() or btn.get("data-in-shelf") == "1":
+            in_shelf = True
+            break
+
+    return {
+        "book_id": bid,
+        "title": title,
+        "author": author,
+        "category": cats[0] if len(cats) > 0 else "",
+        "sub_category": cats[1] if len(cats) > 1 else "",
+        "status": status,
+        "words": words,
+        "intro": intro,
+        "tags": tags[:8],
+        "latest_chapter": latest_chapter,
+        "latest_chapter_id": latest_chapter_id,
+        "latest_update": latest_update,
+        "first_chapter_id": first_chapter_id,
+        "cover_url": cover_url or default_cover_url(bid),
+        "is_vip": is_vip,
+        "in_shelf": in_shelf,
+    }
+
+
+def merge_book_detail(parsed: dict[str, Any], dom_detail: dict[str, Any] | None) -> dict[str, Any]:
+    out = dict(parsed)
+    if not isinstance(dom_detail, dict):
+        return out
+    bid = str(out.get("book_id") or dom_detail.get("book_id") or "")
+    default_cov = default_cover_url(bid) if bid else ""
+    for field, max_len in (
+        ("title", 80),
+        ("author", 40),
+        ("category", 24),
+        ("sub_category", 24),
+        ("latest_chapter", 80),
+        ("latest_update", 32),
+    ):
+        if not out.get(field) and dom_detail.get(field):
+            val = clean_public_text(dom_detail.get(field), max_len)
+            if field == "author":
+                val = re.sub(r"\s*著$", "", val)
+            out[field] = val
+    if not out.get("status") and dom_detail.get("status"):
+        out["status"] = _normalize_status(dom_detail.get("status"))
+    if not out.get("words") and dom_detail.get("words"):
+        out["words"] = _extract_words(dom_detail.get("words"))
+    dom_intro_lines = [clean_public_text(ln) for ln in str(dom_detail.get("intro") or "").splitlines()]
+    dom_intro = "\n".join(ln for ln in dom_intro_lines if ln)[:1500]
+    if len(dom_intro) > len(str(out.get("intro") or "")):
+        out["intro"] = dom_intro
+    if not out.get("tags") and isinstance(dom_detail.get("tags"), list):
+        tags: list[str] = []
+        for t in dom_detail["tags"]:
+            ct = clean_public_text(t, 16)
+            if ct and ct not in tags:
+                tags.append(ct)
+            if len(tags) >= 8:
+                break
+        out["tags"] = tags
+    for id_field in ("first_chapter_id", "latest_chapter_id"):
+        if not out.get(id_field):
+            raw_id = str(dom_detail.get(id_field) or "").strip()
+            if re.fullmatch(r"\d{4,20}", raw_id):
+                out[id_field] = raw_id
+    dom_cov = normalize_cover_url(dom_detail.get("cover_url"))
+    if dom_cov and (not out.get("cover_url") or out.get("cover_url") == default_cov):
+        out["cover_url"] = dom_cov
+    out["is_vip"] = bool(out.get("is_vip") or dom_detail.get("is_vip"))
+    out["in_shelf"] = bool(out.get("in_shelf") or dom_detail.get("in_shelf"))
+    return out

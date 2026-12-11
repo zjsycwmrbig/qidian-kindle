@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Qidian → Kindle Bridge Agent
 // @namespace    https://github.com/zjsycwmrbig/qidian-kindle
-// @version      0.8.0
-// @description  单页请求复用极速评论引擎 + 单章复合字体与 YWQD 混合节点解析：真实 cmap 合并为单一 TTF，捕获自定义节点文本、伪元素、顺序和变换；Web Worker、两阶段预抓与实时进度条。
+// @version      0.9.0
+// @description  单页请求复用极速评论引擎 + 单章复合字体与 YWQD 混合节点解析 + 书城榜单/搜索/详情抓取与加入书架中继；Web Worker、两阶段预抓与实时进度条。
 // @license      MIT
 // @homepageURL  https://github.com/zjsycwmrbig/qidian-kindle
 // @supportURL   https://github.com/zjsycwmrbig/qidian-kindle/issues
@@ -174,6 +174,28 @@
   const capturedBlobUrls = new Map(); // blobUrl -> Blob (capped at 12, <= 2MB)
   const segWaiters = new Map(); // seg -> [resolveFn, ...]
   const replyWaiters = [];      // [{ matchId, resolve }, ...]
+  const shelfActionWaiters = []; // [{ resolve }, ...] active only during add_to_shelf
+  const isShelfActionUrl = (u) => /bookshelf\/add|addtobookshelf|addbook|ajax\/book\/add|bookcase\/add/i.test(String(u || ''));
+  const notifyShelfAction = (url, text, httpStatus) => {
+    if (!shelfActionWaiters.length) return;
+    let json = null;
+    try { if (text) json = JSON.parse(text); } catch (e) { /* noop */ }
+    const ev = { url, status: httpStatus, text: String(text || '').slice(0, 600), json };
+    const list = shelfActionWaiters.splice(0, shelfActionWaiters.length);
+    for (const w of list) {
+      try { w.resolve(ev); } catch (e) { /* noop */ }
+    }
+  };
+  const waitShelfAction = (ms = 6000) => new Promise((resolve) => {
+    const waiter = { resolve: null };
+    const timer = setTimeout(() => {
+      const idx = shelfActionWaiters.indexOf(waiter);
+      if (idx >= 0) shelfActionWaiters.splice(idx, 1);
+      resolve(null);
+    }, ms);
+    waiter.resolve = (ev) => { clearTimeout(timer); resolve(ev); };
+    shelfActionWaiters.push(waiter);
+  });
   const summaryWaiters = [];    // [resolveFn, ...]
   const idleTried = new Set();  // segments already attempted by idle prefetcher on current URL
   let idleDoneForUrl = '';
@@ -906,6 +928,10 @@
   function record(url, text, httpStatus = 200, layer = 'unknown') {
     resetCapturedIfNavigated();
     try {
+      if (shelfActionWaiters.length > 0 && isShelfActionUrl(url)) {
+        alog('info', 'hook_shelf_add', `layer=${layer} status=${httpStatus} bytes=${(text || '').length}`);
+        notifyShelfAction(url, text, httpStatus);
+      }
       if (url.includes('/webcommon/bookshelf/booklist')) {
         if (text) {
           captured.booklist = JSON.parse(text);
@@ -993,7 +1019,7 @@
     const getUrl = () => String(xhr.responseURL || xhr._qdkUrl || fallbackUrl || '');
     xhr.addEventListener('load', () => {
       const u = getUrl();
-      if (u.includes('chapterreview') || u.includes('booklist')) {
+      if (u.includes('chapterreview') || u.includes('booklist') || (shelfActionWaiters.length > 0 && isShelfActionUrl(u))) {
         hookStats.matched++;
         const body = readXhrText(xhr);
         if (xhr._qdkProbe?.candidate) xhr._qdkProbe.candidate.credentials = xhr.withCredentials ? 'include' : 'same-origin';
@@ -1194,7 +1220,7 @@
       return origFetch.call(this, target, init).then((resp) => {
         try {
           const u = (resp && resp.url) || url;
-          if (u.includes('chapterreview') || u.includes('booklist')) {
+          if (u.includes('chapterreview') || u.includes('booklist') || (shelfActionWaiters.length > 0 && isShelfActionUrl(u))) {
             hookStats.matched++;
             resp.clone().text().then((body) => {
               logSizeResponse(probe, resp.status, body);
@@ -1219,7 +1245,7 @@
         const u = String(this.url || '');
         const st = this.status || 200;
         const p = origRespJson.apply(this, arguments);
-        if (u.includes('chapterreview') || u.includes('booklist')) {
+        if (u.includes('chapterreview') || u.includes('booklist') || (shelfActionWaiters.length > 0 && isShelfActionUrl(u))) {
           hookStats.respProto++;
           p.then((data) => {
             try { record(u, JSON.stringify(data), st, 'resp_json'); } catch (e) { /* noop */ }
@@ -1234,7 +1260,7 @@
         const u = String(this.url || '');
         const st = this.status || 200;
         const p = origRespText.apply(this, arguments);
-        if (u.includes('chapterreview') || u.includes('booklist')) {
+        if (u.includes('chapterreview') || u.includes('booklist') || (shelfActionWaiters.length > 0 && isShelfActionUrl(u))) {
           hookStats.respProto++;
           p.then((txt) => {
             try { record(u, txt, st, 'resp_text'); } catch (e) { /* noop */ }
@@ -1268,7 +1294,18 @@
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => setTimeout(r, 0));
     else setTimeout(r, 16);
   });
-  const onTarget = (stepUrl) => norm(stepUrl) === norm(location.href);
+  const onTarget = (stepUrl) => {
+    if (norm(stepUrl) !== norm(location.href)) return false;
+    try {
+      const want = new URL(stepUrl, location.href);
+      if (!want.search) return true;
+      const cur = new URL(location.href);
+      for (const [k, v] of want.searchParams.entries()) {
+        if (cur.searchParams.get(k) !== v) return false;
+      }
+      return true;
+    } catch (e) { return true; }
+  };
 
   const isVisible = (el) => {
     if (!el) return false;
@@ -1280,7 +1317,7 @@
 
   const hasCaptcha = () => {
     if (document.readyState === 'loading') return false;
-    if (document.querySelector('#shelfTable, .catalog-volume, main p, header, .header, .nav-wrap')) return false;
+    if (document.querySelector('#shelfTable, .catalog-volume, main p, header, .header, .nav-wrap, .book-img-text, .rank-view-list, .all-img-list, #result-list, #bookName, .book-info')) return false;
     const txt = (document.body && document.body.innerText || '').trim();
     if (txt.includes('拖动下方滑块完成拼图') || txt.includes('安全验证')) return true;
     if (txt.length > 300) return false;
@@ -2613,6 +2650,255 @@
     return res;
   }
 
+  // ---- bookstore DOM helpers
+  const STORE_BOOK_RE = /\/book\/(\d{4,12})(?:\/|\?|#|$)/;
+  const STORE_CHAPTER_RE = /\/chapter\/\d+\/(\d{4,14})(?:\/|\?|#|$)/;
+  const STORE_PUA_RE = /[\uE000-\uF8FF]/g;
+  const cleanStoreText = (s, maxLen = 0) => {
+    const t = String(s || '').replace(STORE_PUA_RE, '').replace(/\s+/g, ' ').trim();
+    return maxLen > 0 ? t.slice(0, maxLen) : t;
+  };
+  const pickImgUrl = (img) => {
+    if (!img) return '';
+    const attrs = ['data-original', 'data-src', 'data-lazy', 'src'];
+    for (const a of attrs) {
+      const raw = (img.getAttribute && img.getAttribute(a)) || '';
+      if (raw && !raw.startsWith('data:') && !/spacer|blank|placeholder|loading/i.test(raw)) {
+        if (raw.startsWith('//')) return 'https:' + raw;
+        if (/^https?:\/\//i.test(raw)) return raw;
+      }
+    }
+    const cur = img.currentSrc || '';
+    if (cur && /^https?:\/\//i.test(cur)) return cur;
+    return '';
+  };
+  const extractStorePaginationFromDom = (page) => {
+    const p = Math.max(1, Number(page) || 1);
+    const pager = document.querySelector('#page-container, .pagination, .lbf-pagination, [data-pagemax]');
+    let total = p;
+    let hasMore = false;
+    if (pager) {
+      const attrMax = Number(pager.getAttribute('data-pagemax') || pager.getAttribute('data-totalpage') || 0);
+      if (attrMax >= 1) total = Math.max(total, Math.min(20, attrMax));
+      const nums = pager.querySelectorAll('a, button, span, li');
+      for (const el of nums) {
+        const txt = cleanStoreText(el.textContent);
+        if (/^\d{1,3}$/.test(txt)) {
+          const n = Number(txt);
+          if (n <= 100) total = Math.max(total, Math.min(20, n));
+        }
+        if (/下一页|下页|›|»/.test(txt) && !/disabled|disable/i.test(el.className || '') && !el.hasAttribute('disabled')) {
+          hasMore = true;
+        }
+      }
+      if (pager.querySelector('.lbf-pagination-next:not(.lbf-pagination-disabled)')) hasMore = true;
+    }
+    if (total > p) hasMore = true;
+    return { total_pages: total, has_more: hasMore };
+  };
+  const extractStoreBooksFromDom = (channel, page) => {
+    const isRank = ['hotsales', 'yuepiao', 'readindex', 'recom'].includes(channel);
+    const cardSelectors = [
+      '.rank-view-list .book-img-text > ul > li',
+      '#book-img-text .book-img-text > ul > li',
+      '#result-list .book-img-text > ul > li',
+      '.book-img-text > ul > li',
+      '.all-img-list > li',
+      'li[data-rid]',
+      '.res-book-item',
+      '.book-list-item',
+      '.rank-list .book-list li',
+    ];
+    const items = [];
+    const seen = new Set();
+    const baseRank = isRank ? (Math.max(1, Number(page) || 1) - 1) * 20 : 0;
+
+    for (const sel of cardSelectors) {
+      const nodes = document.querySelectorAll(sel);
+      if (!nodes || nodes.length === 0) continue;
+      for (const card of nodes) {
+        const titleLinkSels = ['h2 a[href*="/book/"]', 'h3 a[href*="/book/"]', 'h4 a[href*="/book/"]', '.book-mid-info a[href*="/book/"]', 'a[href*="/book/"]'];
+        let bookId = '';
+        let title = '';
+        for (const tsel of titleLinkSels) {
+          for (const cand of card.querySelectorAll(tsel)) {
+            const cm = (cand.getAttribute('href') || '').match(STORE_BOOK_RE);
+            if (!cm) continue;
+            const ct = cleanStoreText(cand.getAttribute('title') || cand.textContent || '', 80);
+            if (ct && !/^(书籍详情|立即阅读|免费试读|加入书架|已在书架|查看详情)$/.test(ct)) {
+              bookId = cm[1];
+              title = ct;
+              break;
+            }
+          }
+          if (bookId) break;
+        }
+        if (!bookId || seen.has(bookId)) continue;
+        seen.add(bookId);
+
+        const authorEl = card.querySelector('a.name, .author a[href*="author"], .author a, [class*="author"] a');
+        const author = cleanStoreText(authorEl ? authorEl.textContent : '', 40);
+        const catLinks = Array.from(card.querySelectorAll('.author a[href*="chanId"], .author a[href*="all"], .author a.go-sub-type, .book-mid-info .author a'));
+        const cats = catLinks.map((a) => cleanStoreText(a.textContent, 24)).filter((t) => t && t !== author && !/^(连载|完本|完结|签约|VIP)$/.test(t));
+        const metaText = cleanStoreText((card.querySelector('.author, .book-meta, .state, .tag') || {}).textContent || '');
+        const statusMatch = metaText.match(/(连载中?|完本|完结)/);
+        const wordsSource = cleanStoreText((card.querySelector('.total, .update, .book-right-info, .author') || card).textContent || '');
+        const wordsMatch = wordsSource.match(/(\d+(?:\.\d+)?\s*万字|\d{3,}\s*字)/);
+        const introEl = card.querySelector('p.intro, .intro, .book-intro, [class*="intro"]');
+        const latestEl = card.querySelector('.update a[href*="/chapter/"], .update a');
+        const latestHref = (latestEl && latestEl.getAttribute('href')) || '';
+        const latestMatch = latestHref.match(STORE_CHAPTER_RE);
+        const updateTimeEl = card.querySelector('.update span, .update em');
+        const imgEl = card.querySelector('.book-img-box img, img[src*="bookcover"], img[data-original*="bookcover"], img');
+        const rankEl = card.querySelector('.rank-tag, .num-box span, .rank-num');
+        const rankRaw = cleanStoreText(rankEl ? rankEl.textContent : '');
+        const rankNum = /^\d{1,3}$/.test(rankRaw) ? Number(rankRaw) : (isRank ? baseRank + items.length + 1 : null);
+        const cardText = cleanStoreText(card.textContent || '');
+        const shelfBtn = card.querySelector('.add-book, .in-shelf, .blue-btn');
+        const shelfTxt = cleanStoreText(shelfBtn ? shelfBtn.textContent : '');
+
+        items.push({
+          book_id: bookId,
+          title,
+          author,
+          category: cats[0] || '',
+          sub_category: cats[1] || '',
+          status: statusMatch ? (statusMatch[1].startsWith('完') ? '完本' : '连载') : '',
+          words: wordsMatch ? wordsMatch[1].replace(/\s+/g, '') : '',
+          intro: cleanStoreText(introEl ? introEl.textContent : '', 260),
+          latest_chapter: cleanStoreText(latestEl ? latestEl.textContent : '', 80).replace(/^最新更新\s*/, ''),
+          latest_chapter_id: latestMatch ? latestMatch[1] : '',
+          latest_update: cleanStoreText(updateTimeEl ? updateTimeEl.textContent : '', 32),
+          cover_url: pickImgUrl(imgEl),
+          rank: rankNum,
+          is_vip: /(?:^|[^A-Za-z])VIP(?:[^A-Za-z]|$)|VIP作品/i.test(cardText),
+          in_shelf: /已在书架|移出书架/.test(shelfTxt),
+        });
+        if (items.length >= 60) break;
+      }
+      if (items.length >= 3) break;
+    }
+
+    if (items.length < 3) {
+      const anchors = document.querySelectorAll('a[href*="/book/"]');
+      for (const a of anchors) {
+        const m = (a.getAttribute('href') || '').match(STORE_BOOK_RE);
+        if (!m) continue;
+        const bookId = m[1];
+        if (seen.has(bookId)) continue;
+        const title = cleanStoreText(a.getAttribute('title') || a.textContent || '', 80);
+        if (!title || title.length < 2 || /^(书籍详情|立即阅读|免费试读|加入书架|已在书架|查看详情)$/.test(title)) continue;
+        seen.add(bookId);
+        let cover = pickImgUrl(a.querySelector('img'));
+        if (!cover) {
+          const box = a.closest('li, .book-item, .res-book-item, .item, article, div');
+          if (box) cover = pickImgUrl(box.querySelector('img'));
+        }
+        items.push({ book_id: bookId, title, cover_url: cover });
+        if (items.length >= 60) break;
+      }
+    }
+    const pg = channel === 'home' ? { total_pages: 1, has_more: false } : extractStorePaginationFromDom(page);
+    return { extracted: items, ...pg };
+  };
+  const buttonIndicatesInShelf = (el) => {
+    if (!el) return false;
+    const txt = cleanStoreText(el.textContent || el.value || '');
+    const cls = String(el.className || '');
+    return /已在书架|已加入书架|移出书架/.test(txt) || /\bin-shelf\b|\badded-shelf\b/i.test(cls) || el.getAttribute('data-in-shelf') === '1';
+  };
+  const findAddToShelfButton = () => {
+    const selectors = [
+      '#addBookBtn',
+      '.J-getJumpUrl#addBookBtn',
+      '.book-info a.add-book',
+      '.book-info button.add-book',
+      '.book-info .in-shelf',
+      '.book-information a.add-book',
+      '.book-information button.add-book',
+      '.book-op a.add-book',
+      '.book-op button',
+      'a[data-eid*="addBook"]',
+      'button[data-eid*="addBook"]',
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (el) return el;
+    }
+    const candidates = document.querySelectorAll('.book-info a, .book-info button, .book-information a, .book-information button, main a, main button, a, button');
+    for (const el of candidates) {
+      const txt = cleanStoreText(el.textContent || '');
+      if (/^(加入书架|\+?\s*加入书架|已在书架|已加入书架|移出书架)$/.test(txt)) return el;
+    }
+    return null;
+  };
+  const isLoginGateVisible = () => {
+    if (/passport\.yuewen\.com/i.test(location.hostname)) return true;
+    const iframe = document.querySelector('iframe[src*="passport.yuewen.com"], iframe[src*="login"]');
+    if (isVisible(iframe)) return true;
+    const modal = document.querySelector('.login-box, .yw-login-modal, #j-login-wrap, [class*="login-dialog"]');
+    return isVisible(modal);
+  };
+  const extractBookDetailFromDom = (bookId) => {
+    const titleEl = ['#bookName em', '.book-info h1 em', '#bookName', '.book-info h1', '.book-information h1'].map((s) => document.querySelector(s)).find(Boolean);
+    const authorEl = document.querySelector('.book-info .writer, .book-info h1 .writer, .writer-name, a.writer, .author-info a[href*="author"]');
+    const infoRoot = document.querySelector('.book-info, .book-information, .book-detail-wrap') || document.body;
+    const rawTags = Array.from(document.querySelectorAll('.book-info .tag a, .book-info .tag span, .book-attribute a, .book-attribute span, .intro-honor-label a, .tag-wrap a'))
+      .map((el) => cleanStoreText(el.textContent, 16))
+      .filter(Boolean);
+    const tags = [];
+    for (const t of rawTags) {
+      if (!tags.includes(t) && tags.length < 12) tags.push(t);
+    }
+    let status = '';
+    let isVip = false;
+    const cats = [];
+    for (const t of tags) {
+      if (/^连载/.test(t)) status = '连载';
+      else if (/^(完本|完结)/.test(t)) status = '完本';
+      else if (/VIP/i.test(t)) isVip = true;
+      else if (!/^(签约|免费|新书)$/.test(t) && cats.length < 2) cats.push(t);
+    }
+    const infoText = cleanStoreText(infoRoot ? infoRoot.textContent : '');
+    const wordsMatch = infoText.match(/(\d+(?:\.\d+)?\s*万字|\d{3,}\s*字)/);
+    const introEl = document.querySelector('#book-intro-detail, .book-content-wrap .book-intro, .book-intro');
+    let intro = '';
+    if (introEl) {
+      intro = String(introEl.innerText || introEl.textContent || '')
+        .replace(STORE_PUA_RE, '')
+        .split(/\r?\n/)
+        .map((ln) => ln.replace(/\s+/g, ' ').trim())
+        .filter(Boolean)
+        .join('\n')
+        .slice(0, 1500);
+    }
+    const firstEl = document.querySelector('#readBtn, a[data-eid*="read"], .catalog-volume a[href*="/chapter/"], a[href*="/chapter/"]');
+    const firstMatch = ((firstEl && firstEl.getAttribute('href')) || '').match(STORE_CHAPTER_RE);
+    const latestEl = document.querySelector('.update .detail a[href*="/chapter/"], .book-state .detail a[href*="/chapter/"], .latest-chapter a[href*="/chapter/"], .detail a.blue[href*="/chapter/"]');
+    const latestMatch = ((latestEl && latestEl.getAttribute('href')) || '').match(STORE_CHAPTER_RE);
+    const updateTimeEl = document.querySelector('.update .detail .time, .book-state .detail .time, .latest-chapter .time');
+    const coverEl = document.querySelector('#bookImg img, .book-img img, .book-information img[src*="bookcover"], img[src*="bookcover"]');
+    const shelfBtn = findAddToShelfButton();
+    return {
+      book_id: String(bookId || ''),
+      title: cleanStoreText(titleEl ? titleEl.textContent : '', 80),
+      author: cleanStoreText(authorEl ? authorEl.textContent : '', 40).replace(/\s*著$/, ''),
+      category: cats[0] || '',
+      sub_category: cats[1] || '',
+      status,
+      words: wordsMatch ? wordsMatch[1].replace(/\s+/g, '') : '',
+      intro,
+      tags: tags.filter((t) => !/^(连载中?|完本|完结|签约|VIP)$/.test(t)).slice(0, 8),
+      latest_chapter: cleanStoreText(latestEl ? latestEl.textContent : '', 80),
+      latest_chapter_id: latestMatch ? latestMatch[1] : '',
+      latest_update: cleanStoreText(updateTimeEl ? updateTimeEl.textContent : '', 32),
+      first_chapter_id: firstMatch ? firstMatch[1] : '',
+      cover_url: pickImgUrl(coverEl),
+      is_vip: isVip,
+      in_shelf: buttonIndicatesInShelf(shelfBtn),
+    };
+  };
+
   // ---- step handlers
   const handlers = {
     async shelf() {
@@ -2735,6 +3021,97 @@
         if (rep && rep.ok && rep.json) return { replylist: rep.json };
       }
       throw new Error(`获取子评论失败 root_id=${rid} page=${page}`);
+    },
+    async store(step) {
+      const ch = String(step.channel || 'hotsales');
+      const pg = Math.max(1, Number(step.page) || 1);
+      const ok = await waitFor(() => {
+        if (document.querySelector('.book-img-text li a[href*="/book/"], .rank-view-list a[href*="/book/"], .all-img-list a[href*="/book/"], #result-list a[href*="/book/"], .res-book-item a[href*="/book/"]')) return true;
+        if (document.querySelector('.no-result-wrap, .no-data, .empty-result')) return true;
+        return document.readyState === 'complete' && document.querySelectorAll('a[href*="/book/"]').length >= 3;
+      }, 10000);
+      if (!ok && document.readyState !== 'complete') {
+        throw new Error('等待书城页面加载超时');
+      }
+      await sleep(250);
+      const dom = extractStoreBooksFromDom(ch, pg);
+      alog('info', 'store_done', `channel=${ch} page=${pg} extracted=${dom.extracted.length} totalPages=${dom.total_pages}`);
+      return { html: html(), extracted: dom.extracted, page: pg, total_pages: dom.total_pages, has_more: dom.has_more };
+    },
+    async book_detail(step) {
+      const bid = String(step.book_id || '');
+      const ok = await waitFor(() => document.querySelector('#bookName, .book-info h1, .book-information h1'), 10000);
+      if (!ok) throw new Error('等待书籍详情超时');
+      await waitFor(() => document.querySelector('.catalog-volume'), 1500);
+      const detail = extractBookDetailFromDom(bid);
+      alog('info', 'detail_done', `book=${bid} title=${detail.title} inShelf=${detail.in_shelf}`);
+      return { html: html(), detail };
+    },
+    async add_to_shelf(step) {
+      const bid = String(step.book_id || '');
+      const ok = await waitFor(() => isLoginGateVisible() || findAddToShelfButton() || document.querySelector('#bookName, .book-info h1'), 10000);
+      if (!ok) throw new Error('等待书籍详情页超时');
+      if (isLoginGateVisible()) {
+        return { ok: false, not_logged_in: true, message: '起点未登录' };
+      }
+      const btn = await waitFor(() => findAddToShelfButton(), 3000);
+      if (!btn) {
+        return { ok: false, message: '未找到“加入书架”按钮' };
+      }
+      if (buttonIndicatesInShelf(btn)) {
+        return { ok: true, in_shelf: true, already_in_shelf: true, message: '本书已在书架中' };
+      }
+      const netPromise = waitShelfAction(6000);
+      let netEv = null;
+      netPromise.then((ev) => { netEv = ev; });
+      btn.click();
+      const deadline = Date.now() + 6500;
+      while (Date.now() < deadline) {
+        if (isLoginGateVisible()) {
+          return { ok: false, not_logged_in: true, message: '请先在浏览器登录起点账号' };
+        }
+        const curBtn = findAddToShelfButton();
+        if (buttonIndicatesInShelf(curBtn)) {
+          alog('info', 'shelf_add_ok', `book=${bid} via=dom`);
+          return { ok: true, in_shelf: true, already_in_shelf: false, message: '已加入书架' };
+        }
+        const toastEl = document.querySelector('.lbf-tip, .lbf-panel, .el-message, .toast, [class*="toast"]');
+        const toastTxt = cleanStoreText(toastEl ? toastEl.textContent : '', 100);
+        if (/已在书架|已加入书架/.test(toastTxt)) {
+          return { ok: true, in_shelf: true, already_in_shelf: toastTxt.includes('已在'), message: toastTxt };
+        }
+        if (/加入书架成功|收藏成功/.test(toastTxt)) {
+          return { ok: true, in_shelf: true, already_in_shelf: false, message: toastTxt };
+        }
+        if (/请先登录|未登录|登录后/.test(toastTxt)) {
+          return { ok: false, not_logged_in: true, message: toastTxt };
+        }
+        if (netEv) {
+          const j = netEv.json;
+          const code = j && (j.code !== undefined ? Number(j.code) : (j.status !== undefined ? Number(j.status) : null));
+          const msg = cleanStoreText((j && (j.msg || j.message)) || '', 120);
+          if (netEv.status === 401 || code === 1000 || code === -1001 || /未登录|请登录|登录/.test(msg)) {
+            return { ok: false, not_logged_in: true, message: msg || '起点未登录' };
+          }
+          if (/已在书架|重复/.test(msg)) {
+            return { ok: true, in_shelf: true, already_in_shelf: true, message: msg };
+          }
+          if (netEv.status >= 200 && netEv.status < 300 && code === 0) {
+            alog('info', 'shelf_add_ok', `book=${bid} via=net`);
+            return { ok: true, in_shelf: true, already_in_shelf: false, message: msg || '已加入书架' };
+          }
+          if (code !== null && code !== 0) {
+            return { ok: false, message: msg || `加入书架失败 (code=${code})` };
+          }
+          netEv = null;
+        }
+        await sleep(200);
+      }
+      const finalBtn = findAddToShelfButton();
+      if (buttonIndicatesInShelf(finalBtn)) {
+        return { ok: true, in_shelf: true, already_in_shelf: false, message: '已加入书架' };
+      }
+      return { ok: false, message: '已点击加入书架，但未检测到状态变更，请检查浏览器登录状态' };
     },
   };
 
@@ -2859,7 +3236,7 @@
     } finally { busy = false; }
   }
 
-  alog('info', 'boot', `v0.8.0 mode=${cfg.commentMode} simDisabled=${SIMULATE_MODE_DISABLED} timerWorker=${!!timerWorker} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
+  alog('info', 'boot', `v0.9.0 mode=${cfg.commentMode} simDisabled=${SIMULATE_MODE_DISABLED} timerWorker=${!!timerWorker} rs=${document.readyState} vis=${document.visibilityState || 'na'} idlePrefetch=${cfg.idlePrefetch} order=${cfg.idleOrder} idleMs=${cfg.idleIntervalMs} pageSize=${cfg.prefetchPageSize || 'original'} hooks=open:${hookState.open}/send:${hookState.send}/fetch:${!!origFetch}/resp:${!!(W.Response && W.Response.prototype)}`, true);
   (async function loop() {
     while (true) {
       try { await tick(); } catch (e) { await sleep(2000); }

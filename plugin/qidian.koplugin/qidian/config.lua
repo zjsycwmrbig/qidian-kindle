@@ -174,6 +174,26 @@ function Config:setDecodeMode(v)
     s():flush()
 end
 
+-- Bookstore layout mode: "grid" | "list"
+function Config:getStoreMode()
+    local v = s():readSetting("store_mode")
+    return (v == "list") and "list" or "grid"
+end
+function Config:setStoreMode(v) s():saveSetting("store_mode", v == "list" and "list" or "grid"); s():flush() end
+
+-- Bookstore default channel
+function Config:getStoreChannel()
+    local v = s():readSetting("store_channel")
+    if type(v) == "string" and v ~= "" then return v end
+    return "hotsales"
+end
+function Config:setStoreChannel(v)
+    if type(v) == "string" and v ~= "" then
+        s():saveSetting("store_channel", v)
+        s():flush()
+    end
+end
+
 -- TOC order: false = ascending (default), true = descending
 function Config:getTocDesc() return s():readSetting("toc_desc") == true end
 function Config:setTocDesc(v) s():saveSetting("toc_desc", v and true or false); s():flush() end
